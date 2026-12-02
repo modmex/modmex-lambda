@@ -42,12 +42,16 @@ class MCPServer:
         name: str,
         version: str = "0.1.0",
         protocol_version: str = MCP_PROTOCOL_VERSION,
+        dependency_resolver: Any = None,
     ) -> None:
         if not name:
             raise ValueError("MCP server name cannot be empty")
         self.name = name
         self.version = version
         self.protocol_version = protocol_version
+        # Resolves the tools' ``Annotated[..., Depends()]`` parameters. ``include_mcp`` sets the
+        # app's resolver here, so tools and routes share one container (and its singletons).
+        self.dependency_resolver = dependency_resolver
         self._methods: dict[str, Callable[..., Any]] = {
             "server/discover": self._discover,
             "tools/list": self._tools_list,
@@ -314,7 +318,8 @@ class MCPServer:
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             raise ValueError("tools/call 'arguments' must be an object")
-        output = tool.invoke(arguments, request=context, middlewares=self.middlewares, middleware_context=self._tool_context(context, name, arguments))
+        output = tool.invoke(arguments, request=context, dependency_resolver=self.dependency_resolver, middlewares=self.middlewares,
+                             middleware_context=self._tool_context(context, name, arguments))
         return _tool_result(output)
 
     def _resources_list(self, params: dict[str, Any], *, context: Any = None) -> dict[str, Any]:
@@ -361,7 +366,8 @@ class MCPServer:
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             raise ValueError("tools/call 'arguments' must be an object")
-        output = await tool.ainvoke(arguments, request=context, middlewares=self.middlewares, middleware_context=self._tool_context(context, name, arguments))
+        output = await tool.ainvoke(arguments, request=context, dependency_resolver=self.dependency_resolver, middlewares=self.middlewares,
+                                    middleware_context=self._tool_context(context, name, arguments))
         return _tool_result(output)
 
     async def _resources_read_async(self, params: dict[str, Any], *, context: Any = None) -> dict[str, Any]:
