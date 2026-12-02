@@ -1316,6 +1316,25 @@ requests whose `Origin` header is not in the list (403). MCP asks servers to
 validate `Origin` against DNS-rebinding attacks; the default `None` leaves it to
 the infrastructure in front of the function, and `[]` denies every browser origin.
 
+Tools resolve `Annotated[..., Depends()]` parameters with the app's `dependency_resolver`,
+so routes and tools share one container and its singletons (no container per call):
+
+```python
+app = APIGatewayHttpResolver(dependency_resolver=create_dependency_resolver(ServiceModule()))
+mcp = MCPServer(name="loads", version="1.0.0")
+
+
+@mcp.tool()
+def book(args: BookArgs, loads: Annotated[ILoadUseCase, Depends()]) -> dict:
+    return loads.book(args)
+
+
+app.include_mcp(mcp, path="/mcp")
+```
+
+A server given its own resolver (`MCPServer(..., dependency_resolver=...)`, or outside API Gateway)
+keeps it.
+
 ### Choosing the resolver
 
 Choose the resolver from the AWS transport and whether the function must

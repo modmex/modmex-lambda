@@ -184,6 +184,9 @@ class ApiGatewayResolver(BaseRouter, IApiGatewayResolver):
         servers to validate it against DNS-rebinding attacks); ``None`` leaves the
         policy to the infrastructure in front of the function, ``[]`` denies every
         browser origin.
+
+        The server's tools resolve ``Depends()`` with this app's ``dependency_resolver``
+        (one container for routes and tools) unless the server was given its own.
         """
         from modmex_lambda.mcp import MCPServer
         from modmex_lambda.mcp.transport import MCPHttpTransport
@@ -191,6 +194,8 @@ class ApiGatewayResolver(BaseRouter, IApiGatewayResolver):
         if not isinstance(server, MCPServer):
             raise TypeError("include_mcp expects an MCPServer")
 
+        if server.dependency_resolver is None:
+            server.dependency_resolver = self.dependency_resolver
         transport = MCPHttpTransport(server, allowed_origins=allowed_origins)
 
         @self.route(path, method="POST", status_code=200)
