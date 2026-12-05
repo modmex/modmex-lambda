@@ -127,3 +127,46 @@ def test_trim_and_redact_circular_list_tuple_and_set():
     expect(result['event']['items'][1]).to(equal('[CIRCULAR]'))
     expect(result['event']['tuple'][0]).to(equal('[CIRCULAR]'))
     expect(result['event']['set']).to(equal({'token'}))
+
+
+def test_trim_and_redact_logs_models_and_dataclasses_a_step_returned():
+    import dataclasses
+    from datetime import datetime, timezone
+    from enum import Enum
+
+    from modmex import BaseModel
+
+    class Status(Enum):
+        ABANDONED = 'abandoned'
+
+    class Run(BaseModel):
+        id: str
+        status: Status
+        token: str
+        at: datetime
+
+    @dataclasses.dataclass
+    class Sent:
+        provider_id: str
+        token: str
+
+    uow = {
+        'event': {'eem': {'fields': ['token']}},
+        'result': Run(id='r1', status=Status.ABANDONED, token='secret', at=datetime(2026, 12, 5, tzinfo=timezone.utc)),
+        'sent': Sent(provider_id='SM1', token='secret'),
+    }
+
+    trimmed = trim_and_redact(uow)
+
+    result = trimmed['result']
+    assert (result['id'], getattr(result['status'], 'value', result['status']), result['token']) == ('r1', 'abandoned', '[REDACTED]')
+    assert str(result['at']).startswith('2026-12-05')
+    assert trimmed['sent'] == {'provider_id': 'SM1', 'token': '[REDACTED]'}
+
+
+def test_trim_and_redact_leaves_a_mock_alone():
+    from unittest.mock import MagicMock
+
+    trimmed = trim_and_redact({'event': {}, 'result': MagicMock()})
+
+    assert 'result' in trimmed

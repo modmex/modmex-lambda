@@ -343,10 +343,12 @@ class Route(IRoute):
         return match.groupdict()
 
     def _build_middleware_stack(self, router_middlewares: list[Callable[..., Any]], app: IApiGatewayResolver) -> None:
+        # The app's and the route's middlewares run first (authentication, a provider's proof), then the parameters are read and
+        # validated: a request refused by a middleware is refused before its body is looked at.
         middlewares = [
-            app._dependency_middleware,
             *router_middlewares,
             *self.middlewares,
+            app._dependency_middleware,
             RouteEndpointInvoker(),
         ]
 

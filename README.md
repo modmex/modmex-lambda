@@ -292,6 +292,11 @@ def require_auth(app: APIGatewayHttpResolver, next_middleware: NextMiddleware) -
     return next_middleware(app)
 ```
 
+Global middleware runs first, then route middleware, then the route's parameters
+(path, query, headers, body) are read and validated: a request a middleware refuses
+is refused before its body is parsed (since 0.9.0; before, parameters were validated
+first).
+
 Middleware also wraps routing fallbacks, so `404` and `405` responses still flow
 through the middleware chain.
 

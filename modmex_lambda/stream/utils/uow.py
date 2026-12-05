@@ -1,3 +1,4 @@
+import dataclasses
 from array import array
 from collections.abc import Mapping
 from pydash import clone_deep_with, get
@@ -63,6 +64,14 @@ def trim_and_redact(_uow):
                 return '[CIRCULAR]'
             cache.append(value)
             return {clone_value(child_value) for child_value in value}
+
+        # A model or a dataclass a step returned is logged as its fields; pydash can't deep-copy it.
+        # Looked up on the class: a mock answers any attribute and would recurse forever.
+        if callable(getattr(type(value), 'model_dump', None)) and not isinstance(value, type):
+            return clone_value(value.model_dump(), key)
+
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return clone_value(dataclasses.asdict(value), key)
 
         return None
 
