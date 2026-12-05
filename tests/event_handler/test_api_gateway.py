@@ -791,3 +791,60 @@ def test_regex_strip_prefix_only_strips_the_start_of_the_path():
     }
     assert app.resolve(event, None)["body"] == '{"handler":"versioned","uid":"7"}'
     assert app.resolve({**event, "path": "/v1"}, None)["statusCode"] == 404  # stripped to "/"
+
+
+def test_default_error_responses_are_json_strings_api_gateway_accepts() -> None:
+    """A dict body without a JSON content type reached API Gateway as a dict, and API Gateway answered 500 instead of the error."""
+    from modmex_lambda.event_handler.exceptions import BadRequestError, ServiceError
+
+    app = APIGatewayHttpResolver()
+
+    @app.get("/auth")
+    def auth():
+        raise UnauthorizedError("missing token")
+
+    @app.get("/forbidden")
+    def forbidden():
+        raise ForbiddenError({"code": "signature"})
+
+    @app.get("/not-found")
+    def not_found():
+        raise NotFoundError()
+
+    @app.get("/bad")
+    def bad():
+        raise BadRequestError("bad payload")
+
+    @app.get("/conflict")
+    def conflict():
+        raise ServiceError(409, "taken")
+
+    expected = {
+        "/auth": (401, {"message": "missing token"}),
+        "/forbidden": (403, {"message": {"code": "signature"}}),
+        "/not-found": (404, {"message": "Not Found"}),
+        "/bad": (400, {"message": "bad payload"}),
+        "/conflict": (409, {"message": "taken"}),
+    }
+    for path, (status, body) in expected.items():
+        response = app.resolve(http_v2_event("GET", path), object())
+        assert response["statusCode"] == status, path
+        assert isinstance(response["body"], str), path
+        assert json.loads(response["body"]) == body, path
+        assert response["headers"]["Content-Type"] == content_types.APPLICATION_JSON, path
+    missing = app.resolve(http_v2_event("GET", "/no-such-route"), object())
+    assert missing["statusCode"] == 404 and json.loads(missing["body"])["message"] == "Not Found"
+
+
+def test_a_body_that_is_not_json_is_a_400_validation_error_not_a_crash() -> None:
+    app = APIGatewayHttpResolver()
+
+    @app.post("/users")
+    def create(data: Annotated[dict, Body()]):
+        return {"name": data["name"]}
+
+    response = app.resolve(http_v2_event("POST", "/users", headers={"content-type": "application/json"}, body="not json"), object())
+    assert response["statusCode"] == 400
+    body = json.loads(response["body"])
+    assert body["message"] == "Validation Error" and body["detail"] == [{"loc": ["body"], "type": "json_invalid"}]
+    assert app.resolve(http_v2_event("POST", "/users", body={"name": "Ana"}), object())["statusCode"] == 200
