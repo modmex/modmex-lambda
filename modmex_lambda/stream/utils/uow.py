@@ -1,3 +1,4 @@
+import dataclasses
 from array import array
 from collections.abc import Mapping
 from pydash import clone_deep_with, get
@@ -63,6 +64,13 @@ def trim_and_redact(_uow):
                 return '[CIRCULAR]'
             cache.append(value)
             return {clone_value(child_value) for child_value in value}
+
+        # A model or a dataclass a step returned is logged as its fields; pydash can't deep-copy it.
+        if hasattr(value, 'model_dump') and not isinstance(value, type):
+            return clone_value(value.model_dump(), key)
+
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return clone_value(dataclasses.asdict(value), key)
 
         return None
 
