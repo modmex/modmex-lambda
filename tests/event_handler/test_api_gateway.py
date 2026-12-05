@@ -848,3 +848,24 @@ def test_a_body_that_is_not_json_is_a_400_validation_error_not_a_crash() -> None
     body = json.loads(response["body"])
     assert body["message"] == "Validation Error" and body["detail"] == [{"loc": ["body"], "type": "json_invalid"}]
     assert app.resolve(http_v2_event("POST", "/users", body={"name": "Ana"}), object())["statusCode"] == 200
+
+
+def test_a_route_middleware_refuses_before_the_body_is_read() -> None:
+    app = APIGatewayHttpResolver()
+
+    def needs_key(resolver, next_middleware):
+        if (resolver.current_event.headers or {}).get("x-key") != "yes":
+            return Response(status_code=401, content_type="application/json", body=json.dumps({"error_code": "unauthorized"}))
+        return next_middleware(resolver)
+
+    @app.post("/hooks", middlewares=[needs_key])
+    def hook(data: Annotated[dict, Body()]):
+        return {"name": data["name"]}
+
+    refused = app.resolve(http_v2_event("POST", "/hooks", headers={"content-type": "application/json"}, body="not json"), object())
+    invalid = app.resolve(http_v2_event("POST", "/hooks", headers={"content-type": "application/json", "x-key": "yes"}, body="not json"), object())
+    taken = app.resolve(http_v2_event("POST", "/hooks", headers={"x-key": "yes"}, body={"name": "Ana"}), object())
+
+    assert refused["statusCode"] == 401 and json.loads(refused["body"]) == {"error_code": "unauthorized"}
+    assert invalid["statusCode"] == 400
+    assert taken["statusCode"] == 200 and json.loads(taken["body"]) == {"name": "Ana"}
