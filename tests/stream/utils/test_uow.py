@@ -162,3 +162,11 @@ def test_trim_and_redact_logs_models_and_dataclasses_a_step_returned():
     assert (result['id'], getattr(result['status'], 'value', result['status']), result['token']) == ('r1', 'abandoned', '[REDACTED]')
     assert str(result['at']).startswith('2026-12-05')
     assert trimmed['sent'] == {'provider_id': 'SM1', 'token': '[REDACTED]'}
+
+
+def test_trim_and_redact_leaves_a_mock_alone():
+    from unittest.mock import MagicMock
+
+    trimmed = trim_and_redact({'event': {}, 'result': MagicMock()})
+
+    assert 'result' in trimmed
