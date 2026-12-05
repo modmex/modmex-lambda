@@ -426,11 +426,10 @@ app.dependency_overrides[get_token] = lambda: "test-token"
 
 Built-in error responses:
 
-- request validation errors return `400`.
-- `NotFoundError` returns `404`.
-- `MethodNotAllowedError` returns `405`.
-- `UnauthorizedError` returns `401`.
-- `ForbiddenError` returns `403`.
+- request validation errors return `400`, including a body that is not JSON (`{"loc": ["body"], "type": "json_invalid"}`).
+- every `ServiceError` returns its own status as JSON, `{"message": <msg>}`:
+  `BadRequestError` `400`, `UnauthorizedError` `401`, `ForbiddenError` `403`, `NotFoundError` `404`,
+  `MethodNotAllowedError` `405`, or `ServiceError(status_code, msg)` for any other.
 
 Custom handlers can be registered per exception type. The most specific handler
 wins.

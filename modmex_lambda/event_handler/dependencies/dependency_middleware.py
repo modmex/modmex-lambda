@@ -21,7 +21,13 @@ from modmex_lambda.event_handler.response import Response
 
 class DependencyMiddleware(IMiddleware):
     def _get_body(self, app: IApiGatewayResolver) -> Any:
-        return app.current_event.json_body
+        try:
+            return app.current_event.json_body
+        except ValueError as exc:
+            # A body that is not JSON is the client's error (400), not a crash of the route.
+            raise RequestValidationError(
+                [{"type": "json_invalid", "loc": ("body",), "msg": "JSON decode error", "input": {}}],
+            ) from exc
 
     def handler(self, app: IApiGatewayResolver, next_middleware: NextMiddleware) -> Response:
         route: IRoute = app.context.get("_route")

@@ -10,13 +10,7 @@ from enum import Enum
 from http import HTTPStatus
 
 from modmex_lambda.event_handler import content_types
-from modmex_lambda.event_handler.exceptions import (
-    ForbiddenError,
-    MethodNotAllowedError,
-    NotFoundError,
-    RequestValidationError,
-    UnauthorizedError,
-)
+from modmex_lambda.event_handler.exceptions import RequestValidationError, ServiceError
 from modmex_lambda.event_handler.gateway_response import GatewayResponseBuilder
 from modmex_lambda.event_handler.request import Request
 from modmex_lambda.event_handler.response import Response
@@ -332,14 +326,13 @@ class ApiGatewayResolver(BaseRouter, IApiGatewayResolver):
                 status_code=HTTPStatus.BAD_REQUEST.value,
                 content_type=content_types.APPLICATION_JSON,
             )
-        if isinstance(exc, MethodNotAllowedError):
-            return Response(body={"message": "Method Not Allowed"}, status_code=405)
-        if isinstance(exc, NotFoundError):
-            return Response(body={"message": "Not Found"}, status_code=404)
-        if isinstance(exc, UnauthorizedError):
-            return Response(body={"message": "Unauthorized"}, status_code=401)
-        if isinstance(exc, ForbiddenError):
-            return Response(body={"message": "Forbidden"}, status_code=403)
+        if isinstance(exc, ServiceError):
+            # JSON, so the body is serialized: a dict body reached API Gateway as a dict and became a 500.
+            return Response(
+                body={"message": exc.msg},
+                status_code=int(exc.status_code),
+                content_type=content_types.APPLICATION_JSON,
+            )
         return None
 
     @staticmethod
