@@ -49,7 +49,8 @@ def format_fault(err: Exception):
         'timestamp': now(),
         'tags':{
             'functionname': os.getenv('AWS_LAMBDA_FUNCTION_NAME'),
-            'pipeline': err.uow.get('pipeline') or 'undefined'
+            'pipeline': err.uow.get('pipeline') or 'undefined',
+            **_resubmission_tags(err.uow),
         },
         'err': {
             'name': type(err).__name__,
@@ -57,6 +58,18 @@ def format_fault(err: Exception):
             'stack': traceback.format_exc()
         },
         'uow': _trim_and_redact(err.uow)
+    }
+
+def _resubmission_tags(uow) -> dict:
+    """A fault of a resubmission names the fault it retried, the first fault of the chain and the attempt (the first fault is 1)."""
+    units = uow.get('batch') or [uow]
+    marker = next((unit.get('resubmit') for unit in units if isinstance(unit, dict) and unit.get('resubmit')), None)
+    if not marker:
+        return {}
+    return {
+        'resubmitted_from': marker.get('fault_id'),
+        'first_fault_id': marker.get('first_fault_id') or marker.get('fault_id'),
+        'attempt': marker.get('attempt') or 2,
     }
 
 def flush_faults(rule):

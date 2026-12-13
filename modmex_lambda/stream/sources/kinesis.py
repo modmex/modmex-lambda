@@ -17,6 +17,8 @@ class KinesisSource(SourceHandler):
         on_completed: Optional[Callable] = None,
         on_fault: Optional[Callable] = None,
         raise_on_error: bool = True,
+        report_batch_item_failures: bool = True,
+        retry_faults: bool = False,
         logger: Optional[object] = None,
         dependency_resolver: Optional[DependencyResolver] = None,
     ) -> None:
@@ -29,6 +31,9 @@ class KinesisSource(SourceHandler):
             on_completed=on_completed,
             on_fault=on_fault,
             raise_on_error=raise_on_error,
+            report_batch_item_failures=report_batch_item_failures,
+            retry_faults=retry_faults,
+            item_identifier=lambda record: (record.get('kinesis') or {}).get('sequenceNumber'),
             logger=logger,
             dependency_resolver=dependency_resolver,
         )
@@ -43,6 +48,8 @@ def kinesis_source(
     on_completed: Optional[Callable] = None,
     on_fault: Optional[Callable] = None,
     raise_on_error: bool = True,
+    report_batch_item_failures: bool = True,
+    retry_faults: bool = False,
     logger: Optional[object] = None,
     dependency_resolver: Optional[DependencyResolver] = None,
 ):
@@ -54,6 +61,8 @@ def kinesis_source(
         on_completed=on_completed,
         on_fault=on_fault,
         raise_on_error=raise_on_error,
+        report_batch_item_failures=report_batch_item_failures,
+        retry_faults=retry_faults,
         logger=logger,
         dependency_resolver=dependency_resolver,
     )
