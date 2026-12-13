@@ -49,3 +49,29 @@ def test_unexpected_exception_returns_generic_message() -> None:
     response = server.handle(modern("tools/call", params={"name": "broken"}))
     assert response.error.message == "Internal server error"
     assert "secret" not in response.error.message
+
+
+def test_an_mcp_error_raised_by_a_tool_or_its_middleware_reaches_the_client_with_its_message() -> None:
+    from modmex_lambda.mcp import MCPError
+
+    server = MCPServer(name="test")
+
+    @server.tool()
+    def refuse() -> dict:
+        raise MCPError("That carrier is not active")
+
+    @server.tool()
+    def guarded() -> dict:
+        return {"ok": True}
+
+    def deny(ctx, next_middleware):
+        if ctx.name == "guarded":
+            raise MCPError("Not allowed")
+        return next_middleware(ctx)
+
+    server.middleware(deny)
+    request = modern("tools/call", params={"name": "refuse", "arguments": {}})
+    for response in (server.handle(request), asyncio.run(server.handle_async(request))):
+        assert response.error.message == "That carrier is not active"
+        assert response.error.code == JSONRPCErrorCode.INTERNAL_ERROR
+    assert server.handle(modern("tools/call", params={"name": "guarded", "arguments": {}})).error.message == "Not allowed"

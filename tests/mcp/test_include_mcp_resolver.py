@@ -65,3 +65,32 @@ def test_a_server_with_its_own_resolver_keeps_it_also_when_called_async():
     assert server.dependency_resolver is own
     response = asyncio.run(server.handle_async(modern("tools/call", params={"name": "find", "arguments": {"origin": "MTY"}})))
     assert json.loads(response.result["content"][0]["text"])["instance"] == id(own.resolve(ILoads))
+
+
+class FakeLoads(ILoads):
+    def find(self, origin: str) -> dict:
+        return {"origin": origin, "instance": "fake"}
+
+
+def test_an_override_set_on_the_app_reaches_the_tools_even_after_include_mcp():
+    app = APIGatewayHttpResolver(dependency_resolver=create_dependency_resolver(LoadsModule()))
+    app.include_mcp(_server())
+    assert _call(app, "MEX")["instance"] != "fake"
+    app.dependency_overrides[ILoads] = FakeLoads
+    assert _call(app, "MEX")["instance"] == "fake"
+    app.dependency_overrides.clear()
+    assert _call(app, "MEX")["instance"] != "fake"
+
+
+def test_a_server_with_its_own_overrides_keeps_them_also_when_called_async():
+    server = MCPServer(name="loads", dependency_overrides={ILoads: FakeLoads})
+
+    @server.tool()
+    def find(origin: str, loads: Annotated[ILoads, Depends()]) -> dict:
+        return loads.find(origin)
+
+    app = APIGatewayHttpResolver(dependency_resolver=create_dependency_resolver(LoadsModule()))
+    app.include_mcp(server)
+    app.dependency_overrides[ILoads] = Loads
+    response = asyncio.run(server.handle_async(modern("tools/call", params={"name": "find", "arguments": {"origin": "MTY"}})))
+    assert json.loads(response.result["content"][0]["text"])["instance"] == "fake"

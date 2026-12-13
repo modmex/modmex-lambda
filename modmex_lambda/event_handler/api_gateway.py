@@ -180,7 +180,8 @@ class ApiGatewayResolver(BaseRouter, IApiGatewayResolver):
         browser origin.
 
         The server's tools resolve ``Depends()`` with this app's ``dependency_resolver``
-        (one container for routes and tools) unless the server was given its own.
+        (one container for routes and tools) and read this app's ``dependency_overrides``,
+        unless the server was given its own.
         """
         from modmex_lambda.mcp import MCPServer
         from modmex_lambda.mcp.transport import MCPHttpTransport
@@ -190,6 +191,9 @@ class ApiGatewayResolver(BaseRouter, IApiGatewayResolver):
 
         if server.dependency_resolver is None:
             server.dependency_resolver = self.dependency_resolver
+        if server.dependency_overrides is None:
+            # The same dict: overrides set on the app later (in a test) reach the tools too.
+            server.dependency_overrides = self.dependency_overrides
         transport = MCPHttpTransport(server, allowed_origins=allowed_origins)
 
         @self.route(path, method="POST", status_code=200)

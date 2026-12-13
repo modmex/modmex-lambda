@@ -43,6 +43,7 @@ class MCPServer:
         version: str = "0.1.0",
         protocol_version: str = MCP_PROTOCOL_VERSION,
         dependency_resolver: Any = None,
+        dependency_overrides: dict[Callable[..., Any], Callable[..., Any]] | None = None,
     ) -> None:
         if not name:
             raise ValueError("MCP server name cannot be empty")
@@ -52,6 +53,9 @@ class MCPServer:
         # Resolves the tools' ``Annotated[..., Depends()]`` parameters. ``include_mcp`` sets the
         # app's resolver here, so tools and routes share one container (and its singletons).
         self.dependency_resolver = dependency_resolver
+        # Replacements for the tools' dependencies (tests). ``include_mcp`` shares the app's
+        # ``dependency_overrides`` dict, so an override set on the app reaches tools and routes alike.
+        self.dependency_overrides = dependency_overrides
         self._methods: dict[str, Callable[..., Any]] = {
             "server/discover": self._discover,
             "tools/list": self._tools_list,
@@ -168,6 +172,10 @@ class MCPServer:
                     f"MCP method {parsed.method!r} is asynchronous; use handle_async"
                 )
             return None if self._is_notification(request) else JSONRPCResponse.success(parsed.id, result)
+        except MCPError as exc:
+            # Raised by a capability or its middleware on purpose: its message is for the client.
+            response = JSONRPCResponse.failure(parsed.id, JSONRPCErrorCode.INTERNAL_ERROR, str(exc))
+            return None if self._is_notification(request) else response
         except ValueError as exc:
             response = JSONRPCResponse.failure(
                 parsed.id,
@@ -227,6 +235,9 @@ class MCPServer:
             if inspect.isawaitable(result):
                 result = await result
             return None if self._is_notification(request) else JSONRPCResponse.success(parsed.id, result)
+        except MCPError as exc:
+            response = JSONRPCResponse.failure(parsed.id, JSONRPCErrorCode.INTERNAL_ERROR, str(exc))
+            return None if self._is_notification(request) else response
         except ValueError as exc:
             response = JSONRPCResponse.failure(
                 parsed.id,
@@ -318,7 +329,7 @@ class MCPServer:
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             raise ValueError("tools/call 'arguments' must be an object")
-        output = tool.invoke(arguments, request=context, dependency_resolver=self.dependency_resolver, middlewares=self.middlewares,
+        output = tool.invoke(arguments, request=context, dependency_resolver=self.dependency_resolver, dependency_overrides=self.dependency_overrides, middlewares=self.middlewares,
                              middleware_context=self._tool_context(context, name, arguments))
         return _tool_result(output)
 
@@ -366,7 +377,7 @@ class MCPServer:
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             raise ValueError("tools/call 'arguments' must be an object")
-        output = await tool.ainvoke(arguments, request=context, dependency_resolver=self.dependency_resolver, middlewares=self.middlewares,
+        output = await tool.ainvoke(arguments, request=context, dependency_resolver=self.dependency_resolver, dependency_overrides=self.dependency_overrides, middlewares=self.middlewares,
                                     middleware_context=self._tool_context(context, name, arguments))
         return _tool_result(output)
 

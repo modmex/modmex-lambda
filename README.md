@@ -302,8 +302,13 @@ through the middleware chain.
 
 ## Dependency Injection
 
-`Depends` supports nested dependency trees, request-aware dependencies,
-per-invocation caching, and overrides for tests.
+`Depends` resolves a handler's parameters: plain functions (which may depend on
+other functions and on the `Request`), or services from an `injector` container.
+The same `Depends` works in REST routes and MCP tools; stream rules resolve from
+the same container (see [One container for routes, MCP tools and
+streams](#one-container-for-routes-mcp-tools-and-streams)).
+
+### Function dependencies
 
 ```python
 from typing import Annotated
@@ -345,68 +350,157 @@ def get_user(
     return repository.get_user(user_id)
 ```
 
-For constructor-heavy services, pass an `InjectorDependencyResolver` to the app.
-`Depends()` without a callable uses the parameter annotation as the dependency
-token.
+### A container for services
+
+For services built from other services, use an `injector` container. Bind each
+interface to its implementation in a `Module`, build the resolver with
+`create_dependency_resolver(...)` and pass it to the app. `Depends()` without a
+callable resolves the parameter's annotation from the container:
 
 ```python
+from abc import ABC, abstractmethod
 from typing import Annotated
 
-from injector import Injector, Module, inject, provider, singleton
-from modmex_lambda import APIGatewayHttpResolver, Depends, InjectorDependencyResolver
+from injector import Module, provider, singleton
+from modmex_lambda import APIGatewayHttpResolver, Depends, create_dependency_resolver
+from modmex_lambda.connectors.idynamodb import IDynamodbConnector
 from modmex_lambda.event_handler.params import Path
 
 
-class Settings:
-    def __init__(self, tenant_id: str):
-        self.tenant_id = tenant_id
+class IUserRepository(ABC):
+    @abstractmethod
+    def get(self, user_id: str) -> dict: ...
 
 
-class UserRepository:
-    def __init__(self, settings: Settings):
-        self.settings = settings
+class UserRepository(IUserRepository):
+    def __init__(self, connector: IDynamodbConnector):
+        self.connector = connector
 
-    def get_user(self, user_id: int) -> dict:
-        return {"id": user_id, "tenant_id": self.settings.tenant_id}
+    def get(self, user_id: str) -> dict:
+        ...
 
 
-class UserService:
-    def __init__(self, repository: UserRepository):
+class IUserService(ABC):
+    @abstractmethod
+    def get_user(self, user_id: str) -> dict: ...
+
+
+class UserService(IUserService):
+    def __init__(self, repository: IUserRepository):
         self.repository = repository
 
-    def get_user(self, user_id: int) -> dict:
-        return self.repository.get_user(user_id)
+    def get_user(self, user_id: str) -> dict:
+        return self.repository.get(user_id)
 
 
-class AppModule(Module):
+class ServiceModule(Module):
     @singleton
     @provider
-    def provide_settings(self) -> Settings:
-        return Settings(tenant_id="mx")
-
-    @singleton
-    @provider
-    @inject
-    def provide_repository(self, settings: Settings) -> UserRepository:
-        return UserRepository(settings)
+    def provide_repository(self, connector: IDynamodbConnector) -> IUserRepository:
+        return UserRepository(connector)
 
     @singleton
     @provider
-    @inject
-    def provide_service(self, repository: UserRepository) -> UserService:
+    def provide_service(self, repository: IUserRepository) -> IUserService:
         return UserService(repository)
 
 
-container = Injector([AppModule()])
-dependency_resolver = InjectorDependencyResolver(container)
+# Once per Lambda, at import: warm invocations reuse the container and its singletons.
+dependency_resolver = create_dependency_resolver(ServiceModule())
 app = APIGatewayHttpResolver(dependency_resolver=dependency_resolver)
+
 
 @app.get("/users/<user_id>")
 def get_user(
-    user_id: Annotated[int, Path()],
-    service: Annotated[UserService, Depends()],
+    user_id: Annotated[str, Path()],
+    users: Annotated[IUserService, Depends()],
 ):
-    return service.get_user(user_id)
+    return users.get_user(user_id)
+
+handler = app.handler
+```
+
+`create_dependency_resolver(*modules)` is an `InjectorDependencyResolver` over
+`Injector([AwsConnectorsModule(), *modules])`. `AwsConnectorsModule` provides the
+built-in AWS connectors as singletons: `IDynamodbConnector` (table from
+`ENTITY_TABLE_NAME` or `EVENT_TABLE_NAME`), `IEventBridgeConnector`,
+`IEventBridgeSchedulerConnector`, `ICloudWatchConnector`, `ILambdaConnector`,
+`IS3Connector`, `ISNSConnector` and `ISQSConnector`. Build your own
+`InjectorDependencyResolver(Injector([...]))` to leave them out.
+
+`Depends()` without a callable needs a container: with no resolver, the
+annotation itself is called (`IUserService()`), which fails for an interface.
+
+#### Lifetimes
+
+| What | Lives |
+|---|---|
+| A `Depends(...)` value | One request: a dependency asked twice in a request (or by two dependencies) is solved once. `use_cache=False` solves it every time. |
+| A `@singleton` binding | The container: every invocation of a warm Lambda environment. |
+| A binding without scope | A new object each time it is resolved. |
+
+So build the resolver **once, at module level**, never inside the handler: a
+container per invocation throws away its singletons (clients, connections) on
+every call.
+
+#### One container for routes, MCP tools and streams
+
+A service usually has several entrypoints (REST, MCP, listener, trigger). Give
+them all the same resolver factory:
+
+```python
+# service_provider.py
+def get_dependency_resolver():
+    return create_dependency_resolver(DatabaseModule(), ServiceModule())
+
+# rest/handler.py
+app = APIGatewayHttpResolver(dependency_resolver=get_dependency_resolver())
+
+# mcp/handler.py: include_mcp hands the app's resolver to the tools
+app = APIGatewayHttpResolver(dependency_resolver=get_dependency_resolver())
+app.include_mcp(mcp, path="/things/mcp")
+
+# listener/handler.py: rules resolve from the source's resolver
+handler = SqsSource(registry, dependency_resolver=get_dependency_resolver()).handle
+```
+
+A stream rule asks the flavor that runs it for what it needs:
+
+```python
+def notify(uow, task):
+    return task.resolve(INotifyUseCase).send(uow["event"])
+
+registry = RulesRegistry().registry(Task({"id": "notify", "event_type": "thing-created", "execute": notify}))
+```
+
+#### Overrides in tests
+
+`app.dependency_overrides` replaces a dependency in the app's routes and in the
+tools of the MCP servers it mounts (`include_mcp`), until it is removed; the key
+is the callable or the annotation given to `Depends`:
+
+```python
+app.dependency_overrides[get_token] = lambda: "test-token"
+app.dependency_overrides[IUserService] = lambda: FakeUserService()
+...
+app.dependency_overrides.clear()
+```
+
+An `MCPServer` given its own `dependency_overrides` keeps them.
+
+Stream rules resolve from the container (`task.resolve(...)`), not through
+`Depends`, so overrides don't apply to them. Test them with a resolver built for
+the test: a module installed after the real ones replaces their bindings, or keep
+the real bindings and mock the AWS clients they use.
+
+```python
+class TestModule(Module):
+    @provider
+    def provide_service(self) -> IUserService:
+        return FakeUserService()
+
+
+test_resolver = create_dependency_resolver(ServiceModule(), TestModule())
 ```
 
 Disable dependency caching when a dependency must run every time:
@@ -419,12 +513,6 @@ def next_counter() -> int:
 @app.get("/counter")
 def counter(value: Annotated[int, Depends(next_counter, use_cache=False)]):
     return {"value": value}
-```
-
-For tests, set `app.dependency_overrides`:
-
-```python
-app.dependency_overrides[get_token] = lambda: "test-token"
 ```
 
 ## Exception Handling
@@ -772,6 +860,11 @@ handler = KinesisSource(
 ).handle
 ```
 
+SQS, Kinesis and DynamoDB sources answer AWS with the records to retry
+(`batchItemFailures`); their event source mappings need
+`functionResponseType: ReportBatchItemFailures`. See
+[Failures And Retries](#failures-and-retries).
+
 `DynamoDBSource` also accepts parser options when table attributes use custom
 names:
 
@@ -859,22 +952,240 @@ handler = KinesisSource(
 
 Use `concurrency=False` in tests when deterministic order matters.
 
-Handled failures (steps wrapped with `faulty`) are published as `fault` events and
-do not fail the invocation. An **unexpected** error that stops a pipeline (a bug,
-an unwrapped step) is re-raised after every pipeline finished and pending faults
-were flushed, so the Lambda invocation fails and AWS retries the batch: records
-after the failure were never processed and must not be acknowledged. `on_error`
-is still called first. Pass `raise_on_error=False` to a source (or `run`) only if
-you deliberately want such errors reported through `on_error` alone.
+### Failures And Retries
 
-Because a failing batch is retried, bound the retries on the event source so a
-record that always fails (a poison pill) cannot block the stream:
+A Lambda batch carries several records, and every record runs through every rule
+of the registry. A failure therefore belongs to **one rule on one record**, while
+AWS can only retry **whole records**. modmex-lambda handles the two on their own
+paths:
 
-- DynamoDB Streams / Kinesis: set `MaximumRetryAttempts`,
-  `BisectBatchOnFunctionError: true` (isolates the failing record) and an
-  on-failure destination (SQS/SNS) on the event source mapping. Otherwise the
-  shard retries until the record expires (24 h by default).
-- SQS: configure a dead-letter queue (`maxReceiveCount` in the redrive policy).
+- the **record** goes back to its source only when it was not processed (an
+  unexpected error);
+- the **rule** that failed on a record publishes a `fault` event, and that fault
+  is resubmitted to that rule alone, so the rules that already succeeded don't
+  run again.
+
+#### Faults and unexpected errors
+
+| | Fault | Unexpected error |
+|---|---|---|
+| What | An exception inside a rule's callback | An exception anywhere else in a pipeline |
+| Where | `execute`, `emit`, `to_event`, `to_update_request`, `to_s3`, correlation keys and expressions, and the built-in AWS operators (DynamoDB, S3, SNS, SQS, Lambda, CloudWatch) | `event_type` and `filters` matchers, `execute_operators`, custom flavors and operators that don't use `faulty` |
+| The rest of the batch | Keeps running, in that rule and in the others | That rule stops for the records still to come; the other rules keep running |
+| The record | Acknowledged: it is not retried | Sent back to its source (see below) |
+| Trace | A `fault` event on the bus, `on_fault(err)` | `on_error(pipeline_id, err)` and the log |
+
+So raising inside a rule's `execute` (a use case that fails, a provider that
+answers 500) is a fault: it does not block the batch and it is not retried by the
+source. A custom step becomes a fault when it is wrapped with `faulty`:
+
+```python
+from modmex_lambda.stream.utils.faults import faulty
+from modmex_lambda.stream.utils.operators import try_map
+
+source.pipe(try_map(faulty(my_step)))
+```
+
+An unexpected error that carries the unit of work (`err.uow = uow`) is attributed
+to that record; otherwise every record of the batch is considered unprocessed.
+
+#### What goes back to the source
+
+SQS, Kinesis and DynamoDB sources answer AWS with the records to retry instead of
+failing the whole invocation. The answer has the same shape for the three:
+
+```python
+{"batchItemFailures": [{"itemIdentifier": "..."}]}
+```
+
+| | SQS | Kinesis / DynamoDB Streams | SNS / S3 | Resubmission |
+|---|---|---|---|---|
+| Item identifier | `messageId` | the record's sequence number | — | — |
+| No failure | `{"batchItemFailures": []}` | same | `{"statusCode": 200}` | `{"batchItemFailures": []}` |
+| Fault | not listed (unless `retry_faults=True`) | same | not raised | not raised: a new fault |
+| Unexpected error on a known record | that record is listed | that record is listed | raised | raised |
+| Unexpected error, record unknown | every record is listed | every record is listed | raised | raised |
+| Failed record without identifier | the invocation fails | the invocation fails | — | — |
+| What AWS retries | only the listed messages | the shard restarts from the lowest listed sequence number: the records after it run again too | the whole event | nothing: the caller sees the error |
+
+With a decorated handler, the answer is merged into the handler's own response
+(`{"statusCode": 200, "batchItemFailures": [...]}`). `report_batch_item_failures=False`
+turns reporting off for one source: unexpected errors are raised again and AWS
+retries the whole batch (`raise_on_error=False` then only reports them through
+`on_error`).
+
+#### Setting up the event source
+
+Reporting is on by default in the code, but **AWS only reads the answer when the
+event source mapping has `FunctionResponseTypes: [ReportBatchItemFailures]`**.
+Without it AWS takes every record as processed and failures are lost. Bound the
+retries too, so a record that always fails can't block its queue or shard:
+
+```yaml
+functions:
+  listener:
+    handler: src/listener/handler.handler
+    events:
+      - sqs:
+          arn:
+            Fn::GetAtt: [ListenerQueue, Arn]
+          batchSize: 10
+          functionResponseType: ReportBatchItemFailures
+  trigger:
+    handler: src/trigger/handler.handler
+    events:
+      - stream:
+          type: dynamodb
+          arn:
+            Fn::GetAtt: [EntitiesTable, StreamArn]
+          functionResponseType: ReportBatchItemFailures
+          maximumRetryAttempts: 5
+          bisectBatchOnFunctionError: true
+          destinations:
+            onFailure:
+              type: sqs
+              arn:
+                Fn::GetAtt: [TriggerFailures, Arn]
+
+resources:
+  Resources:
+    ListenerQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        # Above the function's timeout.
+        VisibilityTimeout: 180
+        RedrivePolicy:
+          deadLetterTargetArn:
+            Fn::GetAtt: [ListenerDeadLetterQueue, Arn]
+          maxReceiveCount: 3
+    ListenerDeadLetterQueue:
+      Type: AWS::SQS::Queue
+    TriggerFailures:
+      Type: AWS::SQS::Queue
+```
+
+The handler needs nothing else:
+
+```python
+handler = SqsSource(registry, dependency_resolver=resolver).handle
+```
+
+The dead-letter queue and the on-failure destination are the last resort: they
+only receive records that failed the whole function (timeouts, out of memory, a
+record that can't be parsed, or the same unexpected error on every attempt).
+Rule failures travel as faults.
+
+#### Fault events
+
+Faults are published to `BUS_NAME` at the end of the invocation, with
+`DetailType: "fault"`:
+
+```python
+{
+    "id": "...",
+    "type": "fault",
+    "timestamp": 1765650000000,
+    "partition_key": "...",
+    "tags": {
+        "functionname": "things-service-dev-listener",
+        "pipeline": "thing-created-notify",   # the rule that failed
+        # only on the fault of a resubmission:
+        "resubmitted_from": "...",            # the fault that was retried
+        "first_fault_id": "...",              # the first fault of the chain
+        "attempt": 2,                         # the first fault is 1
+    },
+    "err": {"name": "RuntimeError", "message": "...", "stack": "..."},
+    "uow": {"pipeline": "...", "record": {...}, "event": {...}},  # the source record
+}
+```
+
+Nothing consumes them by default: subscribe a service that stores them, alerts
+and resubmits (an EventBridge rule on `{"detail-type": ["fault"]}`). A fault
+nobody reads is a failure nobody hears about.
+
+#### Resubmit a fault to its rule
+
+`resubmission(fault)` builds the payload that runs only the failed rule on the
+fault's records; `resubmission_target(fault)` names the function. Invoke it
+synchronously, so the caller knows at once whether it worked:
+
+```python
+import json
+from modmex_lambda.stream.utils.resubmit import resubmission, resubmission_target
+
+answer = lambda_client.invoke(
+    FunctionName=resubmission_target(fault),
+    InvocationType="RequestResponse",
+    Payload=json.dumps(resubmission(fault)),
+)
+failed_again = "FunctionError" in answer
+```
+
+The payload is the original records plus
+`{"resubmit": {"pipeline", "fault_id", "first_fault_id", "attempt"}}`. The source
+reads that marker, runs only that rule and puts the marker on each unit of work.
+It works the same for SQS, Kinesis and DynamoDB functions, since the function is
+invoked directly with the records.
+
+- If the rule faults again, a new fault is published with `resubmitted_from`,
+  `first_fault_id` and `attempt`: stop after a few attempts.
+- An unexpected error always fails a resubmission (there is no queue to read
+  batch item failures), whatever `raise_on_error` or `report_batch_item_failures`
+  say: the caller gets a `FunctionError`.
+- A rule id the function no longer has (renamed, removed) raises `ValueError`
+  instead of answering as if it had run.
+- A fault without its rule (`tags.pipeline` is `undefined`) or without a source
+  record can't be resubmitted: `resubmission` raises `ValueError`.
+
+#### `retry_faults`
+
+`retry_faults=True` sends the records of faults back to the source as well, and
+**every rule runs on them again**. Use it only when the fault is expected to
+clear by waiting (a lock held by another invocation, a resource still being
+created) and every rule of the registry tolerates running twice:
+
+```python
+handler = SqsSource(registry, retry_faults=True).handle
+```
+
+#### Idempotency
+
+Any record can be delivered more than once: SQS delivers at least once, a stream
+restarts from the lowest failed sequence number, and a resubmission repeats
+whatever the rule did before it failed. Rules that save projections or upsert by
+id tolerate it; rules that send an email or a text, place a call, charge or
+publish events need an idempotency key (the event id plus the rule id, written
+with a condition) before the side effect.
+
+#### Testing failures
+
+Build the source event with the `to_*_records` helpers and assert the answer.
+Faults are published to EventBridge when the invocation ends, so mock the
+EventBridge client (or patch `modmex_lambda.stream.runner.flush_faults`) in tests:
+
+```python
+from modmex_lambda.stream.events.sqs import to_sqs_records
+
+faults = []
+source = SqsSource(registry, concurrency=False, on_fault=faults.append)
+answer = source.handle(to_sqs_records([{"body": json.dumps(event)}]), None)
+
+assert answer == {"batchItemFailures": []}          # a fault doesn't send the record back
+assert faults[0].uow["pipeline"] == "thing-created-notify"
+```
+
+Test a resubmission by handling `resubmission(fault)` with the same source (build
+the fault with `format_fault(err)` from `modmex_lambda.stream.utils.faults`).
+
+#### Logging and custom sources
+
+Logging a unit of work (`print_start` / `print_end`) never fails a pipeline: an
+error there is logged as a warning.
+
+`run(...)` returns a `RunResult` with the faulted units of work (`faulted`) and
+the `(pipeline_id, error)` pairs (`errors`), for sources of your own. A custom
+`SourceHandler` reports batch item failures when it is given an
+`item_identifier(record)`.
 
 ### Publisher Options
 
@@ -901,22 +1212,23 @@ it uses `BUS_SRC` or `custom`.
 
 ### Shared Dependency Injection
 
-REST handlers and stream handlers can share the same `injector.Injector`. Add
-`AwsConnectorsModule` when stream flavors should resolve the built-in AWS
-connectors through DI.
+Sources take the same `dependency_resolver` as the REST app, and bind it to every
+flavor of the registry. A rule resolves what it needs through the flavor that
+runs it (`task.resolve(IThing)`), and the built-in flavors resolve the AWS
+connectors they use from it. Build it once per module, with the same factory as
+the service's other entrypoints:
 
 ```python
-from injector import Injector
-from modmex_lambda import AwsConnectorsModule, InjectorDependencyResolver
+from modmex_lambda.stream.sources import SqsSource
 
-container = Injector([AwsConnectorsModule(), AppModule()])
-dependency_resolver = InjectorDependencyResolver(container)
-
-stream_handler = KinesisSource(
+handler = SqsSource(
     registry,
-    dependency_resolver=dependency_resolver,
+    dependency_resolver=get_dependency_resolver(),
 ).handle
 ```
+
+See [Dependency Injection](#dependency-injection) for the container, the
+lifetimes and testing.
 
 ## Event-Driven Patterns
 
@@ -1285,59 +1597,124 @@ the existing Lambda HTTP resolvers or to Lambda Web Adapter. MCP is an
 optional adapter; it reuses the existing dependency injection, middleware and
 application lifecycle rather than introducing a parallel web framework.
 
+In short: declare tools on an `MCPServer`, mount it on a resolver with
+`include_mcp`, and resolve services in tools with `Depends()` from the app's
+container.
+
 ### Basic server
 
-Tools reuse the existing dependency injection and `modmex` model schemas:
+An MCP server is a set of tools (and optionally resources and prompts) mounted as
+one `POST` route of a resolver. Tools resolve services with the same `Depends()`
+as routes:
 
 ```python
-from typing import Annotated
+from abc import ABC, abstractmethod
+from typing import Annotated, Optional
 
-from modmex import BaseModel
-from modmex_lambda import APIGatewayHttpResolver, Depends
+from injector import Module, provider, singleton
+from modmex import BaseModel, Field
+from modmex_lambda import APIGatewayHttpResolver, Depends, create_dependency_resolver
 from modmex_lambda.mcp import MCPServer
 
 
-class Order(BaseModel):
+class CreateOrderArgs(BaseModel):
     customer: str
     item: str
+    quantity: int = 1
+    note: Optional[str] = Field(default=None, description="What the customer asked for, in their words.")
 
 
-app = APIGatewayHttpResolver()
+class IOrderUseCase(ABC):
+    @abstractmethod
+    def create(self, args: CreateOrderArgs) -> dict: ...
+
+
+class ServiceModule(Module):
+    @singleton
+    @provider
+    def provide_orders(self) -> IOrderUseCase:
+        return OrderUseCase()
+
+
 mcp = MCPServer(name="orders", version="1.0.0")
 
 
 @mcp.tool()
-def create_order(order: Order):
-    return {"status": "received", "order": order.model_dump()}
+def create_order(args: CreateOrderArgs, orders: Annotated[IOrderUseCase, Depends()]) -> dict:
+    """Create an order for a customer; answers the order's status."""
+    return orders.create(args)
 
 
-app.include_mcp(mcp, path="/mcp")
+app = APIGatewayHttpResolver(dependency_resolver=create_dependency_resolver(ServiceModule()))
+app.include_mcp(mcp, path="/orders/mcp")
 handler = app.handler
 ```
+
+`include_mcp` on `APIGatewayHttpResolver` and `APIGatewayRestResolver` gives the
+server the app's `dependency_resolver` and `dependency_overrides`, so routes and
+tools share one container and its singletons. A server built with its own
+(`MCPServer(..., dependency_resolver=..., dependency_overrides=...)`) keeps them.
+`LambdaWebAdapterResolver` has no container: give a streaming server its
+resolver with `MCPServer(..., dependency_resolver=...)`. Build the resolver once,
+at module level (see [Lifetimes](#lifetimes)).
+
+`Depends()` works in tools. Resources and prompts receive only their URI or
+prompt arguments (and `request` / `ctx`): resolve what they need inside a tool,
+or from a module-level service.
 
 Pass `allowed_origins=["https://app.example.com"]` to `include_mcp` to reject
 requests whose `Origin` header is not in the list (403). MCP asks servers to
 validate `Origin` against DNS-rebinding attacks; the default `None` leaves it to
 the infrastructure in front of the function, and `[]` denies every browser origin.
 
-Tools resolve `Annotated[..., Depends()]` parameters with the app's `dependency_resolver`,
-so routes and tools share one container and its singletons (no container per call):
+### Tool arguments
 
-```python
-app = APIGatewayHttpResolver(dependency_resolver=create_dependency_resolver(ServiceModule()))
-mcp = MCPServer(name="loads", version="1.0.0")
+Every parameter of a tool is one top-level argument of `tools/call`, except:
 
+- parameters annotated with `Depends` (resolved, not sent by the client);
+- the reserved names `request` (the HTTP `Request`, `None` outside HTTP),
+  `context` and `ctx` (the `MCPContext`), and `self`.
 
-@mcp.tool()
-def book(args: BookArgs, loads: Annotated[ILoadUseCase, Depends()]) -> dict:
-    return loads.book(args)
+The tool above takes one argument, `args`, so a client calls it with:
 
-
-app.include_mcp(mcp, path="/mcp")
+```json
+{"name": "create_order", "arguments": {"args": {"customer": "acme", "item": "pallet"}}}
 ```
 
-A server given its own resolver (`MCPServer(..., dependency_resolver=...)`, or outside API Gateway)
-keeps it.
+The `inputSchema` of `tools/list` is built from the annotations (modmex models
+included, with their `Field` descriptions); the tool's description is its
+docstring unless `@mcp.tool(description=...)` gives one, and its name is the
+function's unless `@mcp.tool(name=...)` does. Arguments are validated before the
+tool runs: unknown arguments, unknown model fields and missing required values
+are refused. Keep one model argument with flat fields: it is the simplest schema
+for a model to fill. A parameter can't be named `request`.
+
+`ctx: MCPContext` gives the tool's `name`, its validated `arguments`, the
+request's `context`, and in streaming transports `ctx.progress` (report
+progress) and `ctx.cancelled`.
+
+### Results and errors
+
+| The tool | The client gets |
+|---|---|
+| returns a value (dict, model, list, string) | a result with one text content: the value as JSON (a string as is) |
+| returns `{"content": ..., "structuredContent": ..., "isError": ...}` | that result: `content` (a string or content blocks), `structuredContent` when given, `isError` |
+| raises `MCPError("...")` | a JSON-RPC error with that message |
+| raises `ValueError` | a JSON-RPC "invalid params" error with its message (argument validation uses it) |
+| raises anything else | a JSON-RPC "Internal server error"; the exception is logged |
+
+When the caller is a model, answer a refusal it should read and act on as a
+result with `isError: true`: a JSON-RPC error usually reaches the model as a
+failed call, not as an answer.
+
+```python
+@mcp.tool()
+def book(args: BookArgs, loads: Annotated[ILoadUseCase, Depends()]) -> dict:
+    """Book a load for a truck."""
+    if not loads.is_open(args.load_id):
+        return {"content": "The load is no longer available.", "isError": True}
+    return loads.book(args)
+```
 
 ### Choosing the resolver
 
@@ -1449,19 +1826,79 @@ services. The runtime does not provide a session store.
 
 ### Middleware and authorization
 
-MCP uses the existing resolver and middleware pipeline. Authentication should
-be configured with an API Gateway authorizer or application middleware. Tool
-permissions can be implemented as capability middleware:
+MCP uses the existing resolver and middleware pipeline. Authentication belongs to
+the route: an API Gateway authorizer (for example `aws_iam` when only your own
+services call the server) or application middleware.
+
+Capability middleware runs around tools, resources and prompts, after their
+arguments were validated. It is a function `(ctx, next_middleware)`: return
+`next_middleware(ctx)` to go on, or raise `MCPError` to refuse with a message.
+Register it for the whole server, or for one tool:
 
 ```python
-@mcp.tool(middlewares=[PermissionMiddleware(["orders:create"])])
-def create_order(order: Order):
+from modmex_lambda.mcp import MCPContext, MCPError
+
+
+def require_customer(ctx: MCPContext, next_middleware):
+    if ctx.name == "create_order" and not ctx.arguments["args"].customer:
+        raise MCPError("A customer is required")
+    return next_middleware(ctx)
+
+
+mcp.middleware(require_customer)                 # every capability
+
+
+@mcp.tool(middlewares=[require_customer])        # one tool
+def create_order(args: CreateOrderArgs) -> dict:
     ...
 ```
+
+`ctx.arguments` holds the validated values (models, not dicts), and
+`ctx.context` the request's context (what route middleware stored).
 
 `MCPHttpTransport` accepts `allowed_origins=[...]` when the transport should
 enforce an Origin allowlist itself. Leaving it as `None` explicitly delegates
 Origin validation to API Gateway, WAF, or application middleware.
+
+### Testing tools
+
+`MCPServer.handle` takes a JSON-RPC request and needs no HTTP event, so a tool is
+tested through the protocol with the real resolver (mock only the AWS clients and
+third parties):
+
+```python
+from modmex_lambda.mcp import MCP_PROTOCOL_VERSION
+
+
+def call(name: str, arguments: dict):
+    return mcp.handle({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    })
+
+
+def test_an_order_is_received():
+    mcp.dependency_resolver = create_dependency_resolver(ServiceModule())
+    response = call("create_order", {"args": {"customer": "acme", "item": "pallet"}})
+    assert response.error is None
+    assert response.result["isError"] is False
+```
+
+To replace a service, set `app.dependency_overrides[IOrderUseCase] = ...` on the
+app that mounted the server, or build the server with its own
+`dependency_overrides` (see [Overrides in tests](#overrides-in-tests)). Test the
+HTTP route (authorizer context, Origin) through `app.handler` with an API Gateway
+event.
 
 ### Transport boundary
 

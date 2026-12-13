@@ -3,6 +3,7 @@ import json
 import pytest
 
 import modmex_lambda.stream.sources.base as source_base
+from modmex_lambda.stream.runner import RunResult
 from modmex_lambda.stream.events.dynamodb import to_dynamodb_records
 from modmex_lambda.stream.events.kinesis import to_kinesis_records
 from modmex_lambda.stream.events.s3 import to_s3_records
@@ -20,6 +21,14 @@ from modmex_lambda.stream.sources import (
 )
 from modmex_lambda.stream.rules_registry import RulesRegistry
 
+
+
+def returning_a_result(fake_run):
+    """The real run answers what went wrong; a fake that records its calls answers that nothing did."""
+    def run(*args, **kwargs):
+        fake_run(*args, **kwargs)
+        return RunResult()
+    return run
 
 class DummyPipeline:
     id = 'pipeline'
@@ -155,7 +164,7 @@ def test_source_handler_runs_parsed_events(monkeypatch, factory, raw_event, expe
             "kwargs": kwargs,
         })
 
-    monkeypatch.setattr(source_base, 'run', fake_run)
+    monkeypatch.setattr(source_base, 'run', returning_a_result(fake_run))
 
     handler = factory(
         registry,
@@ -166,7 +175,8 @@ def test_source_handler_runs_parsed_events(monkeypatch, factory, raw_event, expe
     )
     result = handler.handle(raw_event, None)
 
-    assert result == {"statusCode": 200}
+    # SQS, Kinesis and DynamoDB answer with the records to retry; the others with a status.
+    assert result == ({"batchItemFailures": []} if handler.report_batch_item_failures else {"statusCode": 200})
     assert calls[0]["events"][0]["event"]["id"] == expected_id
     assert calls[0]["pipelines"] == pipelines
     assert calls[0]["kwargs"]["concurrency"] is False
@@ -185,7 +195,7 @@ def test_source_handler_can_be_used_as_decorator(monkeypatch):
             "kwargs": kwargs,
         })
 
-    monkeypatch.setattr(source_base, 'run', fake_run)
+    monkeypatch.setattr(source_base, 'run', returning_a_result(fake_run))
 
     @kinesis_source(RulesRegistry().registry(DummyPipeline()), concurrency=False)
     def handler(_event, _context):
@@ -202,7 +212,7 @@ def test_source_handler_can_be_used_as_decorator(monkeypatch):
         None,
     )
 
-    assert result == {"statusCode": 202}
+    assert result == {"statusCode": 202, "batchItemFailures": []}
     assert calls[0]["events"][0]["event"]["id"] == "k1"
 
 
@@ -238,7 +248,7 @@ def test_dynamodb_source_uses_parser_options(monkeypatch):
             "kwargs": kwargs,
         })
 
-    monkeypatch.setattr(source_base, 'run', fake_run)
+    monkeypatch.setattr(source_base, 'run', returning_a_result(fake_run))
 
     handler = dynamodb_source(
         RulesRegistry().registry(DummyPipeline()),
@@ -284,7 +294,7 @@ def test_dynamodb_source_class_uses_parser_options(monkeypatch):
             "kwargs": kwargs,
         })
 
-    monkeypatch.setattr(source_base, 'run', fake_run)
+    monkeypatch.setattr(source_base, 'run', returning_a_result(fake_run))
 
     source = DynamoDBSource(
         RulesRegistry().registry(DummyPipeline()),
@@ -328,7 +338,7 @@ def test_source_handler_binds_dependency_resolver(monkeypatch):
         list(events)
         registry.build()
 
-    monkeypatch.setattr(source_base, 'run', fake_run)
+    monkeypatch.setattr(source_base, 'run', returning_a_result(fake_run))
 
     kinesis_source(
         RulesRegistry().registry(pipeline),

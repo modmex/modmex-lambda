@@ -3,7 +3,8 @@ import multiprocessing
 import os
 import threading
 from contextvars import Token
-from typing import Any, Callable, Iterable, TypedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Collection, Iterable, Optional, TypedDict
 
 from reactivex import Observable, from_list, operators as ops
 
@@ -30,6 +31,18 @@ def _publish_to_event_bridge(params: dict[str, Any]) -> Any:
     return publish_to_event_bridge(**params)
 
 
+@dataclass
+class RunResult:
+    """What went wrong in a run, so a source can tell AWS which records to retry.
+
+    ``faulted``: the units of work of handled failures (``faulty``), already published as fault events.
+    ``errors``: ``(pipeline_id, error)`` of unexpected errors that stopped a pipeline; an error carries
+    ``error.uow`` when the step that raised was known, otherwise every unit of work of the run is suspect.
+    """
+    faulted: list[dict] = field(default_factory=list)
+    errors: list[tuple[str, BaseException]] = field(default_factory=list)
+
+
 def run(
     events: Iterable,
     registry: IRulesRegistry,
@@ -40,7 +53,8 @@ def run(
     concurrency=True,
     on_fault: FaultHandler | None = None,
     raise_on_error: bool = True,
-):
+    pipelines: Optional[Collection[str]] = None,
+) -> RunResult:
     """Run every registered pipeline over ``events``.
 
     Handled failures (wrapped with ``faulty``) are published as fault events and
@@ -48,10 +62,23 @@ def run(
     re-raised once all pipelines finished and faults were flushed, so the Lambda
     invocation fails and AWS retries the batch instead of acknowledging records
     that were never processed. ``on_error`` is still called first (observability).
-    Pass ``raise_on_error=False`` to only report such errors through ``on_error``.
+    Pass ``raise_on_error=False`` to only report such errors through ``on_error``
+    and the returned ``RunResult``.
+
+    ``pipelines`` runs only the flavors with those ids (a fault resubmitted to the
+    rule that failed it, without running again the rules that already succeeded).
     """
     pipeline_errors: list[BaseException] = []
-    token: Token = active_fault_handler.set(on_fault)
+    result = RunResult()
+    result_lock = threading.Lock()
+
+    def collect_fault(err):
+        with result_lock:
+            result.faulted.append(err.uow)
+        if on_fault:
+            on_fault(err)
+
+    token: Token = active_fault_handler.set(collect_fault)
     try:
         opt = {
             'bus_name': os.getenv('BUS_NAME'),
@@ -76,7 +103,7 @@ def run(
             source.id = flavor.id
             return source
 
-        lines = list(map(make_lines, registry.build()))
+        lines = list(map(make_lines, _selected(registry.build(), pipelines)))
         pending = len(lines)
         completed = threading.Event()
         completed_lock = threading.Lock()
@@ -98,7 +125,9 @@ def run(
                     on_next(pipeline_id, uow)
 
             def _on_error(pipeline_id, err):
-                pipeline_errors.append(err)
+                with result_lock:
+                    pipeline_errors.append(err)
+                    result.errors.append((pipeline_id, err))
                 try:
                     if on_error:
                         on_error(pipeline_id, err)
@@ -135,3 +164,15 @@ def run(
         for extra in pipeline_errors[1:]:
             pipeline_logger.error(f"Additional pipeline error: {extra!r}")
         raise pipeline_errors[0]
+    return result
+
+
+def _selected(flavors: list, pipelines: Optional[Collection[str]]) -> list:
+    if pipelines is None:
+        return flavors
+    known = {flavor.id for flavor in flavors}
+    unknown = set(pipelines) - known
+    if unknown:
+        # A resubmission for a rule that no longer exists (renamed or removed) must not look processed.
+        raise ValueError(f"Unknown pipelines: {sorted(unknown)}")
+    return [flavor for flavor in flavors if flavor.id in pipelines]
