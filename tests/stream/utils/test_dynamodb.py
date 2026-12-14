@@ -1,4 +1,6 @@
 from decimal import Decimal
+import pytest
+from botocore.exceptions import ClientError
 from expects import equal, expect, have_keys
 from reactivex import from_list
 from modmex_lambda.stream.utils import dynamodb
@@ -40,7 +42,10 @@ class Connector:
     def update(self, request):
         self.updates.append(request)
         if self.update_responses:
-            return self.update_responses.pop(0)
+            answer = self.update_responses.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
         return {
             'Attributes': request,
         }
@@ -246,3 +251,42 @@ def test_query_dynamodb(monkeypatch):
     expect(connector.queries).to(equal([{'KeyConditionExpression': 'pk = :pk'}]))
     expect(collected[0]['query_response']).to(equal([{'id': 'thing-1'}]))
     expect(collected[1]).to(equal({'other': True}))
+
+
+def _client_error(code):
+    return ClientError({'Error': {'Code': code, 'Message': code}}, 'UpdateItem')
+
+
+def test_update_dynamodb_skips_an_update_older_than_the_item(monkeypatch):
+    connector = Connector('table')
+    connector.update_responses = [_client_error('ConditionalCheckFailedException')]
+    monkeypatch.setattr(dynamodb, 'Connector', lambda table_name=None: connector)
+
+    result = update_dynamodb('table')({'update_request': {'Key': {'pk': 'thing-1'}}})
+
+    expect(result['update_response']).to(equal({}))
+
+
+def test_update_dynamodb_runs_the_fallback_after_a_lost_condition(monkeypatch):
+    connector = Connector('table')
+    connector.update_responses = [
+        _client_error('ConditionalCheckFailedException'),
+        {'Attributes': {'fallback': True}},
+    ]
+    monkeypatch.setattr(dynamodb, 'Connector', lambda table_name=None: connector)
+
+    result = update_dynamodb('table')({
+        'update_request': {'Key': {'pk': 'primary'}},
+        'fallback_update_request': {'Key': {'pk': 'fallback'}},
+    })
+
+    expect(result['update_response']).to(equal({'Attributes': {'fallback': True}}))
+
+
+def test_update_dynamodb_raises_every_other_error(monkeypatch):
+    connector = Connector('table')
+    connector.update_responses = [_client_error('ResourceNotFoundException')]
+    monkeypatch.setattr(dynamodb, 'Connector', lambda table_name=None: connector)
+
+    with pytest.raises(ClientError):
+        update_dynamodb('table')({'update_request': {'Key': {'pk': 'thing-1'}}})
