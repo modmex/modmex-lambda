@@ -35,9 +35,7 @@ class UpdateDynamoDB(IOperator):
     def invoke(self, uow):
         if not uow.get(self.update_request_field):
             return uow
-        update_response = self.connector.update(
-            self._to_dynamodb_request(uow[self.update_request_field])
-        )
+        update_response = self._update(uow[self.update_request_field])
         if update_response == {} and uow.get(self.fallback_update_request_field):
             update_response = self.connector.update(
                 self._to_dynamodb_request(uow[self.fallback_update_request_field])
@@ -47,12 +45,28 @@ class UpdateDynamoDB(IOperator):
             self.update_response_field: update_response
         }
 
+    def _update(self, request):
+        # A request that loses its condition (the timestamp guard: the item already holds a
+        # newer version, or the same event came twice) is a stale update: it is skipped, not a
+        # fault. It answers {} so a fallback request, when there is one, still runs.
+        try:
+            return self.connector.update(self._to_dynamodb_request(request))
+        except Exception as err:  # pylint: disable=broad-except
+            if _lost_its_condition(err):
+                return {}
+            raise
+
     @staticmethod
     def _to_dynamodb_request(request):
         return json.loads(
             json.dumps(request, cls=JSONEncoder),
             parse_float=Decimal
         )
+
+
+def _lost_its_condition(err: Exception) -> bool:
+    response = getattr(err, 'response', None) or {}
+    return response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
 
 
 class PutDynamoDB(IOperator):
