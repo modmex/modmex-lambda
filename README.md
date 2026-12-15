@@ -1163,6 +1163,25 @@ resubmission) it becomes a fault like any other. It is never raised past the rul
 raise it only inside a rule's steps (`faulty`, as `execute` is), because an
 exception outside them stops the whole stream.
 
+On SQS, a record that goes back counts as a receive, and after the queue's
+`maxReceiveCount` it lands in the dead-letter queue: records waiting on a busy lock
+spend the budget meant for errors, and the ones that lost the same lock all come
+back together after the visibility timeout. `retry_later_requeue=True` sends a
+copy of the record to its queue instead, delayed a random number of seconds within
+`retry_later_delay`, and counts the original as processed. The copy keeps the body
+and the message attributes and counts its requeues in the `modmex-retry-later`
+attribute; past `retry_later_limit`, or when sending fails, it goes back as a
+batch item failure. The function needs `sqs:SendMessage` on its queue:
+
+```python
+handler = SqsSource(
+    registry,
+    retry_later_requeue=True,
+    retry_later_delay=(5, 60),   # seconds, at random
+    retry_later_limit=30,
+).handle
+```
+
 #### `retry_faults`
 
 `retry_faults=True` sends the records of faults back to the source as well, and
