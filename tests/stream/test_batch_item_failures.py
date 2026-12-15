@@ -14,7 +14,7 @@ from modmex_lambda.stream.sources.dynamodb import DynamoDBSource
 from modmex_lambda.stream.sources.kinesis import KinesisSource
 from modmex_lambda.stream.sources.base import SourceHandler
 from modmex_lambda.stream.sources.sqs import SqsSource, sqs_source
-from modmex_lambda.stream.utils.faults import format_fault
+from modmex_lambda.stream.utils.faults import RetryLater, format_fault
 from modmex_lambda.stream.utils.print import print_end, print_start
 from modmex_lambda.stream.utils.resubmit import resubmission, resubmission_target
 
@@ -285,3 +285,49 @@ def test_a_decorated_handler_that_doesnt_report_answers_its_own_response():
         return {'statusCode': 200}
 
     assert handler(messages('a'), None) == {'statusCode': 200}
+
+
+def busy_on(name):
+    def execute(uow, _task):
+        if uow['event']['name'] == name:
+            raise RetryLater(f'{name} is busy')
+        return 'done'
+    return execute
+
+
+@pytest.mark.parametrize('concurrency', [False, True])
+def test_retry_later_sends_its_record_back_with_no_fault_and_no_error(concurrency):
+    faults, errors, done = [], [], []
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=concurrency,
+        on_fault=faults.append,
+        on_error=lambda pipeline_id, err: errors.append(pipeline_id),
+        on_next=lambda pipeline_id, uow: done.append(uow['event']['name']),
+    )
+    answer = source.handle(messages('a', 'b', 'c'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
+    assert (faults, errors, sorted(done)) == ([], [], ['a', 'c'])
+
+
+def test_retry_later_comes_back_without_retry_faults_and_once_with_it():
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b')), task('second', failing_on('b'))),
+        concurrency=False,
+        retry_faults=True,
+    )
+    answer = source.handle(messages('a', 'b'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
+
+
+def test_retry_later_fails_the_invocation_where_nothing_reads_batch_item_failures():
+    registry = RulesRegistry().registry(task('first', busy_on('b')))
+    with pytest.raises(RetryLater, match='b is busy'):
+        SqsSource(registry, concurrency=False, report_batch_item_failures=False).handle(messages('b'), None)
+    with pytest.raises(RetryLater):
+        SqsSource(registry, concurrency=False).handle({**messages('b'), 'resubmit': {'pipeline': 'first', 'fault_id': 'f1'}}, None)
+
+
+def test_retry_later_is_exported_from_the_stream_package():
+    from modmex_lambda.stream import RetryLater as exported
+    assert exported is RetryLater
