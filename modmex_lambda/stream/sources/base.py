@@ -24,8 +24,8 @@ class SourceHandler(Generic[S, E]):
     come back too, and every rule runs on them again.
 
     A step that raises ``RetryLater`` (its work can't run now: a lock another invocation holds) sends its record back
-    with no fault and no error logged, whatever ``retry_faults`` says; a source with nothing to give records back to (no
-    reporting, or a resubmission) fails the invocation instead.
+    with no fault and no error logged, whatever ``retry_faults`` says; where nothing reads batch item failures (no
+    reporting, or a resubmission) it is a fault like any other. Nothing is raised either way.
 
     An event with ``{"resubmit": {"pipeline": "<rule id>"}}`` next to its records (see ``resubmission``) runs only that rule,
     with the marker on each unit of work (a new fault names the one it retried). A resubmission is invoked directly, with no
@@ -81,9 +81,6 @@ class SourceHandler(Generic[S, E]):
         if marker:
             units = [{**unit, RESUBMIT_KEY: marker} for unit in units]
         result = self._run(units, [marker["pipeline"]] if marker else None, resubmitted=bool(marker))
-        if result.retried and (marker or not self.report_batch_item_failures):
-            # Nothing reads batch item failures here: failing the invocation is the only way to try again.
-            raise result.retried[0][1]
         if not self.report_batch_item_failures:
             return {"statusCode": 200}
         return {"batchItemFailures": self._failures(units, result)}
@@ -104,6 +101,7 @@ class SourceHandler(Generic[S, E]):
             # read them, so it raises and its caller sees the error.
             raise_on_error=resubmitted or (self.raise_on_error and not self.report_batch_item_failures),
             pipelines=pipelines,
+            give_back=self.report_batch_item_failures and not resubmitted,
         )
 
     @staticmethod

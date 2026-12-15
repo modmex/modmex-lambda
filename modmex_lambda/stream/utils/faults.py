@@ -129,8 +129,8 @@ def faults(err):
         if retry_handler:
             retry_handler(err)
             return
-        # Outside a source nothing can give the record back: it stops the run like an unexpected error.
-        raise err
+        # Nothing can give the record back here: it becomes a fault like any handled failure, never an error that
+        # stops the stream.
     if hasattr(err, 'uow'):
         fault_handler = active_fault_handler.get()
         if fault_handler:

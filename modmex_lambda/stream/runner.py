@@ -56,6 +56,7 @@ def run(
     on_fault: FaultHandler | None = None,
     raise_on_error: bool = True,
     pipelines: Optional[Collection[str]] = None,
+    give_back: bool = False,
 ) -> RunResult:
     """Run every registered pipeline over ``events``.
 
@@ -69,6 +70,9 @@ def run(
 
     ``pipelines`` runs only the flavors with those ids (a fault resubmitted to the
     rule that failed it, without running again the rules that already succeeded).
+
+    ``give_back``: the caller can return records to their source (batch item failures), so a ``RetryLater`` goes to
+    ``result.retried`` instead of becoming a fault.
     """
     pipeline_errors: list[BaseException] = []
     result = RunResult()
@@ -85,7 +89,7 @@ def run(
             result.retried.append((err.uow, err))
 
     token: Token = active_fault_handler.set(collect_fault)
-    retry_token: Token = active_retry_handler.set(collect_retry)
+    retry_token: Token = active_retry_handler.set(collect_retry if give_back else None)
     try:
         opt = {
             'bus_name': os.getenv('BUS_NAME'),

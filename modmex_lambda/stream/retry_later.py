@@ -4,4 +4,5 @@
 class RetryLater(Exception):
     """Raised by a step whose unit of work can't run now but will later: a lock another invocation holds, a resource
     still being created. Its record goes back to the source (``batchItemFailures``) with no fault and no error logged.
-    A source that can't give records back (SNS, S3, a resubmission) fails the invocation instead."""
+    Raise it inside a rule's steps (``faulty``), never outside them. Where nothing can give records back (SNS, S3,
+    reporting off, a resubmission, ``run`` without a source) it is a fault like any other."""

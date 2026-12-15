@@ -7,7 +7,7 @@ from reactivex import operators as ops
 import modmex_lambda.stream.runner as runner_module
 from modmex_lambda.stream.events.dynamodb import to_dynamodb_records
 from modmex_lambda.stream.events.kinesis import to_kinesis_records
-from modmex_lambda.stream.events.sqs import to_sqs_records
+from modmex_lambda.stream.events.sqs import from_sqs, to_sqs_records
 from modmex_lambda.stream.flavors.task import Task
 from modmex_lambda.stream.rules_registry import RulesRegistry
 from modmex_lambda.stream.sources.dynamodb import DynamoDBSource
@@ -320,12 +320,28 @@ def test_retry_later_comes_back_without_retry_faults_and_once_with_it():
     assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
 
 
-def test_retry_later_fails_the_invocation_where_nothing_reads_batch_item_failures():
-    registry = RulesRegistry().registry(task('first', busy_on('b')))
-    with pytest.raises(RetryLater, match='b is busy'):
-        SqsSource(registry, concurrency=False, report_batch_item_failures=False).handle(messages('b'), None)
-    with pytest.raises(RetryLater):
-        SqsSource(registry, concurrency=False).handle({**messages('b'), 'resubmit': {'pipeline': 'first', 'fault_id': 'f1'}}, None)
+def test_retry_later_is_a_fault_where_nothing_reads_batch_item_failures_and_nothing_is_raised():
+    registry = RulesRegistry().registry(task('first', busy_on('b')), task('second', lambda uow, _task: 'done'))
+    faults, done = [], []
+    off = SqsSource(registry, concurrency=False, report_batch_item_failures=False, on_fault=faults.append,
+                    on_next=lambda pipeline_id, uow: done.append(pipeline_id))
+    assert off.handle(messages('a', 'b'), None) == {'statusCode': 200}
+    resubmitted = SqsSource(registry, concurrency=False, on_fault=faults.append)
+    assert resubmitted.handle({**messages('b'), 'resubmit': {'pipeline': 'first', 'fault_id': 'f1'}}, None) == {'batchItemFailures': []}
+    assert [type(err).__name__ for err in faults] == ['RetryLater', 'RetryLater']
+    assert sorted(done) == ['first', 'second', 'second']
+
+
+def test_retry_later_in_a_run_without_a_source_is_a_fault_and_the_stream_goes_on():
+    faults, done = [], []
+    result = runner_module.run(
+        from_sqs(messages('a', 'b', 'c')),
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=False,
+        on_fault=faults.append,
+        on_next=lambda pipeline_id, uow: done.append(uow['event']['name']),
+    )
+    assert (result.retried, len(result.faulted), done) == ([], 1, ['a', 'c'])
 
 
 def test_retry_later_is_exported_from_the_stream_package():

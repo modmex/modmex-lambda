@@ -1003,7 +1003,7 @@ failing the whole invocation. The answer has the same shape for the three:
 | Item identifier | `messageId` | the record's sequence number | — | — |
 | No failure | `{"batchItemFailures": []}` | same | `{"statusCode": 200}` | `{"batchItemFailures": []}` |
 | Fault | not listed (unless `retry_faults=True`) | same | not raised | not raised: a new fault |
-| `RetryLater` | that record is listed, no fault, no error | same | raised | raised |
+| `RetryLater` | that record is listed, no fault, no error | same | a fault | a fault |
 | Unexpected error on a known record | that record is listed | that record is listed | raised | raised |
 | Unexpected error, record unknown | every record is listed | every record is listed | raised | raised |
 | Failed record without identifier | the invocation fails | the invocation fails | — | — |
@@ -1159,7 +1159,9 @@ def message_turn(uow, task):
 The record comes back once even when several rules ask for it. Every rule of the
 registry runs on it again, so the other rules must tolerate a second delivery (see
 Idempotency). Where nothing reads batch item failures (reporting off, SNS, S3, a
-resubmission) the invocation fails instead, so AWS or the caller tries again.
+resubmission) it becomes a fault like any other. It is never raised past the rule:
+raise it only inside a rule's steps (`faulty`, as `execute` is), because an
+exception outside them stops the whole stream.
 
 #### `retry_faults`
 
