@@ -7,14 +7,14 @@ from reactivex import operators as ops
 import modmex_lambda.stream.runner as runner_module
 from modmex_lambda.stream.events.dynamodb import to_dynamodb_records
 from modmex_lambda.stream.events.kinesis import to_kinesis_records
-from modmex_lambda.stream.events.sqs import to_sqs_records
+from modmex_lambda.stream.events.sqs import from_sqs, to_sqs_records
 from modmex_lambda.stream.flavors.task import Task
 from modmex_lambda.stream.rules_registry import RulesRegistry
 from modmex_lambda.stream.sources.dynamodb import DynamoDBSource
 from modmex_lambda.stream.sources.kinesis import KinesisSource
 from modmex_lambda.stream.sources.base import SourceHandler
 from modmex_lambda.stream.sources.sqs import SqsSource, sqs_source
-from modmex_lambda.stream.utils.faults import format_fault
+from modmex_lambda.stream.utils.faults import RetryLater, format_fault
 from modmex_lambda.stream.utils.print import print_end, print_start
 from modmex_lambda.stream.utils.resubmit import resubmission, resubmission_target
 
@@ -285,3 +285,65 @@ def test_a_decorated_handler_that_doesnt_report_answers_its_own_response():
         return {'statusCode': 200}
 
     assert handler(messages('a'), None) == {'statusCode': 200}
+
+
+def busy_on(name):
+    def execute(uow, _task):
+        if uow['event']['name'] == name:
+            raise RetryLater(f'{name} is busy')
+        return 'done'
+    return execute
+
+
+@pytest.mark.parametrize('concurrency', [False, True])
+def test_retry_later_sends_its_record_back_with_no_fault_and_no_error(concurrency):
+    faults, errors, done = [], [], []
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=concurrency,
+        on_fault=faults.append,
+        on_error=lambda pipeline_id, err: errors.append(pipeline_id),
+        on_next=lambda pipeline_id, uow: done.append(uow['event']['name']),
+    )
+    answer = source.handle(messages('a', 'b', 'c'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
+    assert (faults, errors, sorted(done)) == ([], [], ['a', 'c'])
+
+
+def test_retry_later_comes_back_without_retry_faults_and_once_with_it():
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b')), task('second', failing_on('b'))),
+        concurrency=False,
+        retry_faults=True,
+    )
+    answer = source.handle(messages('a', 'b'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
+
+
+def test_retry_later_is_a_fault_where_nothing_reads_batch_item_failures_and_nothing_is_raised():
+    registry = RulesRegistry().registry(task('first', busy_on('b')), task('second', lambda uow, _task: 'done'))
+    faults, done = [], []
+    off = SqsSource(registry, concurrency=False, report_batch_item_failures=False, on_fault=faults.append,
+                    on_next=lambda pipeline_id, uow: done.append(pipeline_id))
+    assert off.handle(messages('a', 'b'), None) == {'statusCode': 200}
+    resubmitted = SqsSource(registry, concurrency=False, on_fault=faults.append)
+    assert resubmitted.handle({**messages('b'), 'resubmit': {'pipeline': 'first', 'fault_id': 'f1'}}, None) == {'batchItemFailures': []}
+    assert [type(err).__name__ for err in faults] == ['RetryLater', 'RetryLater']
+    assert sorted(done) == ['first', 'second', 'second']
+
+
+def test_retry_later_in_a_run_without_a_source_is_a_fault_and_the_stream_goes_on():
+    faults, done = [], []
+    result = runner_module.run(
+        from_sqs(messages('a', 'b', 'c')),
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=False,
+        on_fault=faults.append,
+        on_next=lambda pipeline_id, uow: done.append(uow['event']['name']),
+    )
+    assert (result.retried, len(result.faulted), done) == ([], 1, ['a', 'c'])
+
+
+def test_retry_later_is_exported_from_the_stream_package():
+    from modmex_lambda.stream import RetryLater as exported
+    assert exported is RetryLater

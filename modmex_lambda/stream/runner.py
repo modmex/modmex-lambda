@@ -14,7 +14,7 @@ from modmex_lambda.stream.utils.eventbridge import publish_to_event_bridge
 from modmex_lambda.stream.utils.faults import flush_faults
 from modmex_lambda.logging import Logger
 from modmex_lambda.stream.utils.operators import tap
-from modmex_lambda.stream.utils.faults import FaultHandler, active_fault_handler
+from modmex_lambda.stream.utils.faults import FaultHandler, active_fault_handler, active_retry_handler
 
 
 PublishFactory = Callable[[dict[str, Any]], Any]
@@ -38,8 +38,10 @@ class RunResult:
     ``faulted``: the units of work of handled failures (``faulty``), already published as fault events.
     ``errors``: ``(pipeline_id, error)`` of unexpected errors that stopped a pipeline; an error carries
     ``error.uow`` when the step that raised was known, otherwise every unit of work of the run is suspect.
+    ``retried``: ``(uow, error)`` of steps that raised ``RetryLater``: their records go back to the source, with no fault.
     """
     faulted: list[dict] = field(default_factory=list)
+    retried: list[tuple[dict, BaseException]] = field(default_factory=list)
     errors: list[tuple[str, BaseException]] = field(default_factory=list)
 
 
@@ -54,6 +56,7 @@ def run(
     on_fault: FaultHandler | None = None,
     raise_on_error: bool = True,
     pipelines: Optional[Collection[str]] = None,
+    give_back: bool = False,
 ) -> RunResult:
     """Run every registered pipeline over ``events``.
 
@@ -67,6 +70,9 @@ def run(
 
     ``pipelines`` runs only the flavors with those ids (a fault resubmitted to the
     rule that failed it, without running again the rules that already succeeded).
+
+    ``give_back``: the caller can return records to their source (batch item failures), so a ``RetryLater`` goes to
+    ``result.retried`` instead of becoming a fault.
     """
     pipeline_errors: list[BaseException] = []
     result = RunResult()
@@ -78,7 +84,12 @@ def run(
         if on_fault:
             on_fault(err)
 
+    def collect_retry(err):
+        with result_lock:
+            result.retried.append((err.uow, err))
+
     token: Token = active_fault_handler.set(collect_fault)
+    retry_token: Token = active_retry_handler.set(collect_retry if give_back else None)
     try:
         opt = {
             'bus_name': os.getenv('BUS_NAME'),
@@ -158,6 +169,7 @@ def run(
         })
 
     finally:
+        active_retry_handler.reset(retry_token)
         active_fault_handler.reset(token)
 
     if pipeline_errors and raise_on_error:

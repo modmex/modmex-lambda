@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from reactivex import operators as ops, create, Observer
 from  pydash import map_, clone_deep_with, pick
 from .time import now
+from ..retry_later import RetryLater
 
 
 FAULT_EVENT_TYPE = 'fault'
@@ -18,6 +19,14 @@ active_fault_handler: ContextVar[FaultHandler | None] = ContextVar(
     "reactive_fault_handler",
     default=None,
 )
+
+RetryHandler = Callable[[Any], None]
+
+active_retry_handler: ContextVar[RetryHandler | None] = ContextVar(
+    "reactive_retry_handler",
+    default=None,
+)
+
 
 
 def throw_fault(uow, ignore=False):
@@ -115,6 +124,13 @@ def _trim_and_redact(_uow):
 
 
 def faults(err):
+    if isinstance(err, RetryLater) and hasattr(err, 'uow'):
+        retry_handler = active_retry_handler.get()
+        if retry_handler:
+            retry_handler(err)
+            return
+        # Nothing can give the record back here: it becomes a fault like any handled failure, never an error that
+        # stops the stream.
     if hasattr(err, 'uow'):
         fault_handler = active_fault_handler.get()
         if fault_handler:

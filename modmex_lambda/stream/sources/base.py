@@ -8,6 +8,7 @@ from modmex_lambda.logging import Logger
 from modmex_lambda.stream.irules_registry import IRulesRegistry
 from modmex_lambda.stream.runner import RunResult, run
 from modmex_lambda.stream.utils.contracts import Uow, Event
+from modmex_lambda.stream.utils.faults import RetryLater
 from modmex_lambda.stream.utils.resubmit import RESUBMIT_KEY
 
 S = TypeVar('S', bound=dict)
@@ -21,6 +22,10 @@ class SourceHandler(Generic[S, E]):
     an unexpected error stopped a pipeline on it (every record of the batch when the error doesn't say which one). Handled
     faults are already published as fault events and are not retried, unless ``retry_faults`` is set: then their records
     come back too, and every rule runs on them again.
+
+    A step that raises ``RetryLater`` (its work can't run now: a lock another invocation holds) sends its record back
+    with no fault and no error logged, whatever ``retry_faults`` says; where nothing reads batch item failures (no
+    reporting, or a resubmission) it is a fault like any other. Nothing is raised either way.
 
     An event with ``{"resubmit": {"pipeline": "<rule id>"}}`` next to its records (see ``resubmission``) runs only that rule,
     with the marker on each unit of work (a new fault names the one it retried). A resubmission is invoked directly, with no
@@ -96,6 +101,7 @@ class SourceHandler(Generic[S, E]):
             # read them, so it raises and its caller sees the error.
             raise_on_error=resubmitted or (self.raise_on_error and not self.report_batch_item_failures),
             pipelines=pipelines,
+            give_back=self.report_batch_item_failures and not resubmitted,
         )
 
     @staticmethod
@@ -109,6 +115,9 @@ class SourceHandler(Generic[S, E]):
             uow = getattr(err, "uow", None)
             # Without the unit of work, the records after the failure were never processed: all of them come back.
             failed.extend(_records(uow) if uow else [unit.get("record") for unit in units])
+        for uow, err in result.retried:
+            self.logger.info(f"Pipeline {uow.get('pipeline')}: retry later ({err})")
+            failed.extend(_records(uow))
         if self.retry_faults:
             for uow in result.faulted:
                 failed.extend(_records(uow))

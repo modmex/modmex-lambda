@@ -1003,6 +1003,7 @@ failing the whole invocation. The answer has the same shape for the three:
 | Item identifier | `messageId` | the record's sequence number | — | — |
 | No failure | `{"batchItemFailures": []}` | same | `{"statusCode": 200}` | `{"batchItemFailures": []}` |
 | Fault | not listed (unless `retry_faults=True`) | same | not raised | not raised: a new fault |
+| `RetryLater` | that record is listed, no fault, no error | same | a fault | a fault |
 | Unexpected error on a known record | that record is listed | that record is listed | raised | raised |
 | Unexpected error, record unknown | every record is listed | every record is listed | raised | raised |
 | Failed record without identifier | the invocation fails | the invocation fails | — | — |
@@ -1136,6 +1137,31 @@ invoked directly with the records.
   instead of answering as if it had run.
 - A fault without its rule (`tags.pipeline` is `undefined`) or without a source
   record can't be resubmitted: `resubmission` raises `ValueError`.
+
+#### `RetryLater`: try again later, without a fault
+
+A step whose work can't run now but will later (a lock another invocation holds, a
+resource still being created) raises `RetryLater`. Its record goes back to the
+source with no fault published and no error logged, whatever `retry_faults` says;
+only an `info` line names the rule:
+
+```python
+from modmex_lambda.stream import RetryLater
+
+
+def message_turn(uow, task):
+    try:
+        task.resolve(ITurns).on_message(uow['event']['message'])
+    except SessionBusy as busy:
+        raise RetryLater(f'session {busy} is busy') from busy
+```
+
+The record comes back once even when several rules ask for it. Every rule of the
+registry runs on it again, so the other rules must tolerate a second delivery (see
+Idempotency). Where nothing reads batch item failures (reporting off, SNS, S3, a
+resubmission) it becomes a fault like any other. It is never raised past the rule:
+raise it only inside a rule's steps (`faulty`, as `execute` is), because an
+exception outside them stops the whole stream.
 
 #### `retry_faults`
 
