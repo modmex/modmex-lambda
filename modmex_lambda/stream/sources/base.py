@@ -104,6 +104,11 @@ class SourceHandler(Generic[S, E]):
             give_back=self.report_batch_item_failures and not resubmitted,
         )
 
+    def _later(self, records: list) -> list:
+        """The records of a RetryLater: the ones returned go back to the source as batch item failures. A source that can
+        send a record back another way (SqsSource with ``retry_later_requeue``) returns only those it couldn't."""
+        return records
+
     @staticmethod
     def _resubmission(event: S):
         return event.get(RESUBMIT_KEY) if isinstance(event, dict) else None
@@ -115,12 +120,17 @@ class SourceHandler(Generic[S, E]):
             uow = getattr(err, "uow", None)
             # Without the unit of work, the records after the failure were never processed: all of them come back.
             failed.extend(_records(uow) if uow else [unit.get("record") for unit in units])
-        for uow, err in result.retried:
-            self.logger.info(f"Pipeline {uow.get('pipeline')}: retry later ({err})")
-            failed.extend(_records(uow))
         if self.retry_faults:
             for uow in result.faulted:
                 failed.extend(_records(uow))
+        later: list[dict] = []
+        for uow, err in result.retried:
+            self.logger.info(f"Pipeline {uow.get('pipeline')}: retry later ({err})")
+            later.extend(_records(uow))
+        # A record that comes back anyway (an error or a fault on another rule) is not handed to _later as well.
+        coming_back = {self.item_identifier(record) for record in failed if record}
+        failed.extend(self._later([record for record in later if not record or self.item_identifier(record) not in coming_back]))
+        failed.extend(record for record in later if record and self.item_identifier(record) in coming_back)
         identifiers = []
         for record in failed:
             identifier = self.item_identifier(record) if record else None

@@ -347,3 +347,90 @@ def test_retry_later_in_a_run_without_a_source_is_a_fault_and_the_stream_goes_on
 def test_retry_later_is_exported_from_the_stream_package():
     from modmex_lambda.stream import RetryLater as exported
     assert exported is RetryLater
+
+
+QUEUE_ARN = 'arn:aws:sqs:us-east-1:123456789012:the-queue'
+
+
+def queued(*names, attributes=None):
+    event = messages(*names)
+    for record in event['Records']:
+        record['eventSourceARN'] = QUEUE_ARN
+        if attributes is not None:
+            record['messageAttributes'] = attributes
+    return event
+
+
+def test_with_requeue_retry_later_sends_a_delayed_copy_and_counts_the_record_as_processed():
+    client = MagicMock()
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=False,
+        retry_later_requeue=True,
+        retry_later_delay=(5, 9),
+        sqs_client=client,
+    )
+    answer = source.handle(queued('a', 'b', 'c', attributes={'kind': {'dataType': 'String', 'stringValue': 'x'}}), None)
+    assert answer == {'batchItemFailures': []}
+    client.send_message.assert_called_once()
+    sent = client.send_message.call_args.kwargs
+    assert sent['QueueUrl'] == 'https://sqs.us-east-1.amazonaws.com/123456789012/the-queue'
+    assert json.loads(sent['MessageBody'])['name'] == 'b'
+    assert 5 <= sent['DelaySeconds'] <= 9
+    assert sent['MessageAttributes'] == {
+        'kind': {'DataType': 'String', 'StringValue': 'x'},
+        'modmex-retry-later': {'DataType': 'Number', 'StringValue': '1'},
+    }
+
+
+def test_a_requeued_copy_counts_its_requeues_and_comes_back_as_a_failure_past_the_limit():
+    client = MagicMock()
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=False,
+        retry_later_requeue=True,
+        retry_later_limit=3,
+        sqs_client=client,
+    )
+    second = source.handle(queued('b', attributes={'modmex-retry-later': {'dataType': 'Number', 'stringValue': '2'}}), None)
+    assert second == {'batchItemFailures': []}
+    assert client.send_message.call_args.kwargs['MessageAttributes']['modmex-retry-later']['StringValue'] == '3'
+    client.reset_mock()
+    last = source.handle(queued('b', attributes={'modmex-retry-later': {'dataType': 'Number', 'stringValue': '3'}}), None)
+    assert last == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000000'}]}
+    client.send_message.assert_not_called()
+
+
+def test_a_copy_that_cant_be_sent_goes_back_as_a_failure():
+    client = MagicMock()
+    client.send_message.side_effect = RuntimeError('throttled')
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b'))),
+        concurrency=False,
+        retry_later_requeue=True,
+        sqs_client=client,
+    )
+    answer = source.handle(queued('a', 'b'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
+
+
+def test_a_record_that_comes_back_for_a_fault_too_is_not_also_requeued():
+    client = MagicMock()
+    source = SqsSource(
+        RulesRegistry().registry(task('first', busy_on('b')), task('second', failing_on('b'))),
+        concurrency=False,
+        retry_faults=True,
+        retry_later_requeue=True,
+        sqs_client=client,
+    )
+    answer = source.handle(queued('a', 'b'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000001'}]}
+    client.send_message.assert_not_called()
+
+
+def test_without_requeue_retry_later_still_goes_back_as_a_failure():
+    client = MagicMock()
+    source = SqsSource(RulesRegistry().registry(task('first', busy_on('b'))), concurrency=False, sqs_client=client)
+    answer = source.handle(queued('b'), None)
+    assert answer == {'batchItemFailures': [{'itemIdentifier': '00000000-0000-0000-0000-000000000000'}]}
+    client.send_message.assert_not_called()
