@@ -12,6 +12,47 @@ from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_typ
 from modmex import BaseModel
 
 
+_INJECTED = {"self", "request", "context", "ctx"}
+
+
+def body_parameter(callable_: Any, hints: dict[str, Any] | None = None) -> tuple[str, type[BaseModel]] | None:
+    """The parameter that takes the whole tool input, as in an HTTP route.
+
+    ``options: Annotated[SearchOptions, Body()]`` makes the model's fields the
+    tool's arguments (``{"origin": ...}``) instead of one argument named after
+    the parameter (``{"options": {"origin": ...}}``). It must be a model and the
+    tool's only input; dependencies, ``request`` and ``ctx`` still come too.
+    """
+    if hints is None:
+        try:
+            hints = get_type_hints(callable_, include_extras=True)
+        except Exception:
+            hints = {}
+    body: tuple[str, type[BaseModel]] | None = None
+    inputs: list[str] = []
+    for name, parameter in inspect.signature(callable_).parameters.items():
+        if name in _INJECTED:
+            continue
+        annotation = hints.get(name, parameter.annotation)
+        if _is_dependency(annotation):
+            continue
+        inputs.append(name)
+        if not _is_body(annotation):
+            continue
+        model = get_args(annotation)[0]
+        if not (inspect.isclass(model) and issubclass(model, BaseModel)):
+            raise TypeError(f"Body() parameter {name!r} must be a model, not {model!r}")
+        if body is not None:
+            raise TypeError(f"Only one parameter can be the tool's Body(): {body[0]!r} and {name!r}")
+        body = (name, model)
+    if body is not None and len(inputs) > 1:
+        others = ", ".join(repr(name) for name in inputs if name != body[0])
+        raise TypeError(
+            f"Body() parameter {body[0]!r} takes the whole tool input; move {others} into its model"
+        )
+    return body
+
+
 def input_schema(
     callable_: Any,
     *,
@@ -19,13 +60,22 @@ def input_schema(
 ) -> dict[str, Any]:
     """Build an object schema from a callable signature.
 
-    Dependency-injected parameters are excluded from the public MCP input.
+    Dependency-injected parameters are excluded from the public MCP input. With
+    a ``Body()`` parameter, the schema is its model's.
     """
     excluded = excluded or set()
     try:
         hints = get_type_hints(callable_, include_extras=True)
     except Exception:
         hints = {}
+    body = body_parameter(callable_, hints)
+    if body is not None:
+        schema = deepcopy(body[1].model_json_schema())
+        schema.setdefault("type", "object")
+        schema.setdefault("properties", {})
+        schema.setdefault("required", [])
+        schema["additionalProperties"] = False
+        return schema
 
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -71,6 +121,14 @@ def schema_for_type(annotation: Any) -> dict[str, Any]:
     if inspect.isclass(annotation) and issubclass(annotation, BaseModel):
         return deepcopy(annotation.model_json_schema())
     return {"type": _json_type(annotation)}
+
+
+def _is_body(annotation: Any) -> bool:
+    from modmex_lambda.event_handler.params import Body
+
+    if get_origin(annotation) is not Annotated:
+        return False
+    return any(isinstance(item, Body) for item in get_args(annotation)[1:])
 
 
 def _is_dependency(annotation: Any) -> bool:

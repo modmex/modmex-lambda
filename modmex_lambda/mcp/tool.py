@@ -12,7 +12,7 @@ from modmex_lambda.event_handler.dependencies.depends import Depends, solve_depe
 from modmex_lambda.event_handler.routing import capture_definition_locals
 from modmex_lambda.validation import ModmexValidator
 from modmex_lambda.mcp.middleware import MCPContext, MCPMiddleware, run_middleware, run_middleware_async
-from modmex_lambda.mcp.schema import input_schema
+from modmex_lambda.mcp.schema import body_parameter, input_schema
 
 
 class MCPTool:
@@ -33,6 +33,8 @@ class MCPTool:
             self._hints = get_type_hints(handler, include_extras=True)
         except (NameError, TypeError):
             self._hints = getattr(handler, "__annotations__", {}).copy()
+        # The parameter that takes the whole input (Annotated[Model, Body()]), if any.
+        self._body = body_parameter(handler, self._hints)
         self.middlewares = list(middlewares or [])
 
     def add_middlewares(self, middlewares: list[MCPMiddleware]) -> None:
@@ -46,6 +48,9 @@ class MCPTool:
         }
 
     def argument_names(self) -> set[str]:
+        """The names a tools/call may send: the Body() model's fields, or the parameters."""
+        if self._body is not None:
+            return set(getattr(self._body[1], "__annotations__", {}))
         hints = self._hints
         names: set[str] = set()
         for name, parameter in inspect.signature(self.handler).parameters.items():
@@ -64,26 +69,9 @@ class MCPTool:
         middleware_context: MCPContext | None = None,
         middlewares: list[MCPMiddleware] | None = None,
     ) -> Any:
-        arguments = arguments or {}
-        unknown = set(arguments) - self.argument_names()
-        if unknown:
-            raise ValueError(f"Unexpected tool arguments: {', '.join(sorted(unknown))}")
+        arguments = self._bind(arguments or {})
         parameters = inspect.signature(self.handler).parameters
-        for name in self.argument_names():
-            parameter = parameters[name]
-            if name not in arguments:
-                if parameter.default is inspect.Signature.empty:
-                    raise ValueError(f"Missing tool argument: {name}")
-                continue
-            try:
-                _reject_extra_model_fields(arguments[name], self._hints.get(name, parameter.annotation), [name])
-                arguments[name] = ModmexValidator().validate(
-                    arguments[name],
-                    self._hints.get(name, parameter.annotation),
-                    [name],
-                )
-            except Exception as exc:
-                raise ValueError(f"Invalid tool argument '{name}': {exc}") from exc
+
         def endpoint(ctx: MCPContext) -> Any:
             values = solve_dependencies(
                 dependant=self.dependant,
@@ -107,18 +95,8 @@ class MCPTool:
         middleware_context = kwargs.pop("middleware_context", None)
         middlewares = kwargs.pop("middlewares", None)
         request = kwargs.get("request")
-        unknown = set(arguments) - self.argument_names()
-        if unknown:
-            raise ValueError(f"Unexpected tool arguments: {', '.join(sorted(unknown))}")
+        arguments = self._bind(arguments)
         parameters = inspect.signature(self.handler).parameters
-        for name in self.argument_names():
-            parameter = parameters[name]
-            if name not in arguments:
-                if parameter.default is inspect.Signature.empty:
-                    raise ValueError(f"Missing tool argument: {name}")
-                continue
-            _reject_extra_model_fields(arguments[name], self._hints.get(name, parameter.annotation), [name])
-            arguments[name] = ModmexValidator().validate(arguments[name], self._hints.get(name, parameter.annotation), [name])
 
         def endpoint(ctx: MCPContext) -> Any:
             values = solve_dependencies(dependant=self.dependant, request=request, dependency_overrides=kwargs.get("dependency_overrides"), dependency_resolver=kwargs.get("dependency_resolver"))
@@ -132,6 +110,33 @@ class MCPTool:
 
         context = middleware_context or MCPContext(request=request, server=None, capability="tools", name=self.name, arguments=arguments)
         return await run_middleware_async([*(middlewares or []), *self.middlewares], context, endpoint)
+
+    def _bind(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Check a tools/call's arguments and turn them into the handler's."""
+        unknown = set(arguments) - self.argument_names()
+        if unknown:
+            raise ValueError(f"Unexpected tool arguments: {', '.join(sorted(unknown))}")
+        if self._body is not None:
+            name, model = self._body
+            try:
+                return {name: ModmexValidator().validate(dict(arguments), model, [name])}
+            except Exception as exc:
+                raise ValueError(f"Invalid tool arguments: {exc}") from exc
+        parameters = inspect.signature(self.handler).parameters
+        bound = dict(arguments)
+        for name in self.argument_names():
+            parameter = parameters[name]
+            if name not in bound:
+                if parameter.default is inspect.Signature.empty:
+                    raise ValueError(f"Missing tool argument: {name}")
+                continue
+            annotation = self._hints.get(name, parameter.annotation)
+            try:
+                _reject_extra_model_fields(bound[name], annotation, [name])
+                bound[name] = ModmexValidator().validate(bound[name], annotation, [name])
+            except Exception as exc:
+                raise ValueError(f"Invalid tool argument '{name}': {exc}") from exc
+        return bound
 
     def arguments(self) -> set[str]:
         """Compatibility alias for :meth:`argument_names`."""

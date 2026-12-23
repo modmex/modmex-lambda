@@ -1726,13 +1726,35 @@ The tool above takes one argument, `args`, so a client calls it with:
 {"name": "create_order", "arguments": {"args": {"customer": "acme", "item": "pallet"}}}
 ```
 
+To take the whole input as one model, as an HTTP route takes its body, mark it
+`Body()`: the model's fields are then the tool's arguments, with no wrapper.
+
+```python
+from modmex_lambda.event_handler.params import Body
+
+@mcp.tool()
+def create_order(args: Annotated[CreateOrder, Body()], orders: Annotated[IOrderUseCase, Depends()]) -> dict:
+    """Create an order."""
+    return orders.create(args)
+```
+
+```json
+{"name": "create_order", "arguments": {"customer": "acme", "item": "pallet"}}
+```
+
+The `inputSchema` is the model's own (its `Field` descriptions included), so
+the model filling it sees one flat object. A `Body()` parameter must be a model
+and the tool's only input: dependencies, `request` and `ctx` still come, any
+other argument belongs in the model. A tool without `Body()` keeps taking one
+argument per parameter, as above.
+
 The `inputSchema` of `tools/list` is built from the annotations (modmex models
 included, with their `Field` descriptions); the tool's description is its
 docstring unless `@mcp.tool(description=...)` gives one, and its name is the
 function's unless `@mcp.tool(name=...)` does. Arguments are validated before the
 tool runs: unknown arguments, unknown model fields and missing required values
-are refused. Keep one model argument with flat fields: it is the simplest schema
-for a model to fill. A parameter can't be named `request`.
+are refused. Prefer one `Body()` model with flat fields: it is the simplest
+schema for a model to fill. A parameter can't be named `request`.
 
 `ctx: MCPContext` gives the tool's `name`, its validated `arguments`, the
 request's `context`, and in streaming transports `ctx.progress` (report
